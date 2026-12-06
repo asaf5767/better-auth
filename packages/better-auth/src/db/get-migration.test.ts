@@ -8,6 +8,29 @@ import { organization } from "../plugins/organization";
 import { getMigrations, UnsafeMigrationError } from "./get-migration";
 import { getSchema } from "./get-schema";
 
+/** @see https://www.sqlite.org/lang_createtable.html#the_default_clause */
+it("includes opted-in static defaults when creating a table", async () => {
+	const db = new DatabaseSync(":memory:");
+	try {
+		const { compileMigrations } = await getMigrations({
+			database: db,
+			user: {
+				additionalFields: {
+					revision: { type: "number", defaultValue: 0, databaseDefault: true },
+					adapterOnly: { type: "number", defaultValue: 0 },
+				},
+			},
+		});
+
+		const sql = await compileMigrations();
+		expect(sql).toContain('create table "user"');
+		expect(sql).toContain('"revision" integer default 0 not null');
+		expect(sql).toContain('"adapterOnly" integer not null');
+	} finally {
+		db.close();
+	}
+});
+
 // A 1.6-shape team/teamMember schema: the 1.7 `memberCount` and `membershipKey`
 // columns are missing, so getMigrations must ADD them to a populated table.
 function createLegacyOrgDb() {

@@ -66,7 +66,7 @@ type JWTPayloadWithOptional = {
 };
 
 /**
- * Per-call signing overrides shared by `resolveSigningKey()` and `signJWT()`.
+ * Per-call overrides for `resolveSigningKey()`.
  *
  * The key selectors shift key selection away from the
  * default "most recently created live key" behavior:
@@ -75,10 +75,9 @@ type JWTPayloadWithOptional = {
  *   (matches the JWS `kid` header). Throws if not found; never auto-mints
  *   a replacement (admin-provisioned key is the contract).
  * - `signingAlgorithm` — load the most recent live key with that `alg`. If
- *   none exists AND the algorithm is declared in `options.jwks.keyPairConfigs`
- *   (or equals the primary `keyPairConfig.alg`), the key is lazy-minted on
- *   demand. Otherwise throws with a descriptive error naming what IS
- *   provisioned.
+ *   none exists, returns `null` when `allowKeyCreation` is `false`. By
+ *   default it creates a key for the primary algorithm or an algorithm in
+ *   `options.jwks.keyPairConfigs`, and throws for an unconfigured algorithm.
  *
  * Used by the OAuth provider plugin to honor per-resource `signingAlgorithm` /
  * `signingKeyId` overrides without re-implementing key resolution.
@@ -86,14 +85,18 @@ type JWTPayloadWithOptional = {
 export interface SigningKeyOverrides {
 	signingKeyId?: string | undefined;
 	signingAlgorithm?: JWSAlgorithms | undefined;
-	/** Returns null if there is no stored key for `signingAlgorithm`. */
+	/**
+	 * Set to `false` to return `null` when an algorithm-only lookup finds no
+	 * live key. Defaults to allowing key creation.
+	 */
 	allowKeyCreation?: boolean | undefined;
 }
 
 /**
  * Resolves the JWKS signing key, decrypts it, and imports it
- * for use with jose's SignJWT. Returns null when signing is
- * delegated to a custom jwt.sign callback.
+ * for use with jose's SignJWT. Returns `null` for a custom `jwt.sign`
+ * callback or when an algorithm-only lookup finds no live key and
+ * `allowKeyCreation` is `false`.
  *
  * Callers that need the signing algorithm before constructing
  * the JWT payload (e.g. for OIDC at_hash) should call this

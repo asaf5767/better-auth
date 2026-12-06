@@ -277,7 +277,7 @@ describe("oauth-provider - beforeTokenIssuance", async () => {
 		expect(server.events).not.toContain("customTokenResponseFields");
 		expect(await countTokenRows(server)).toBe(rowsBefore);
 
-		// A refusal consumes the code.
+		// This authorization-code grant consumes the code on policy refusal.
 		server.policy.refuse = false;
 		const hookCalls = server.events.length;
 		const retried = await redeem();

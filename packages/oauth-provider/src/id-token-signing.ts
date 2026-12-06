@@ -33,8 +33,9 @@ type SigningCapability = {
 	pending?: Promise<boolean> | undefined;
 };
 
+// Each auth instance owns its plugin lookup, which endpoint contexts preserve when copied.
 const knownCapabilities = new WeakMap<
-	GenericEndpointContext["context"]["adapter"],
+	GenericEndpointContext["context"]["getPlugin"],
 	Map<JWSAlgorithms, SigningCapability>
 >();
 const SIGNING_CAPABILITY_TTL = 60_000;
@@ -72,13 +73,6 @@ function canCreatePrimarySigningKey(
 	);
 }
 
-function requiresStoredSigningKey(
-	options: JwtOptions | undefined,
-	alg: JWSAlgorithms,
-) {
-	return !options?.jwt?.sign && !canCreatePrimarySigningKey(options, alg);
-}
-
 async function probeSigningAlgorithm(
 	ctx: GenericEndpointContext,
 	options: JwtOptions | undefined,
@@ -108,7 +102,7 @@ async function probeSigningAlgorithm(
 
 		// Only the primary algorithm in the built-in keyring can be offered
 		// before provisioning. Check core's generation config without writing.
-		if (requiresStoredSigningKey(options, alg)) {
+		if (!canCreatePrimarySigningKey(options, alg)) {
 			return false;
 		}
 		const additionalConfig = options?.jwks?.keyPairConfigs?.find(
@@ -132,19 +126,18 @@ function checkSigningCapability(
 	alg: JWSAlgorithms,
 	{ recheckAvailable = false }: { recheckAvailable?: boolean } = {},
 ): Promise<boolean> {
-	const adapter = ctx.context.adapter;
-	let capabilities = knownCapabilities.get(adapter);
+	const { getPlugin } = ctx.context;
+	let capabilities = knownCapabilities.get(getPlugin);
 	if (!capabilities) {
 		capabilities = new Map();
-		knownCapabilities.set(adapter, capabilities);
+		knownCapabilities.set(getPlugin, capabilities);
 	}
 	const previous = capabilities.get(alg);
 	if (previous?.pending) return previous.pending;
 	if (
 		previous &&
 		previous.expiresAt > Date.now() &&
-		(!recheckAvailable || previous.available === false) &&
-		!requiresStoredSigningKey(options, alg)
+		(!recheckAvailable || previous.available === false)
 	) {
 		return Promise.resolve(previous.available === true);
 	}
@@ -185,7 +178,7 @@ export function getIdTokenSigningAlgorithms(
 ): JWSAlgorithms[] | ["HS256"] {
 	if (opts.disableJwtPlugin) return ["HS256"];
 	const primary = options?.jwks?.keyPairConfig?.alg ?? "EdDSA";
-	const capabilities = knownCapabilities.get(ctx.context.adapter);
+	const capabilities = knownCapabilities.get(ctx.context.getPlugin);
 	return configuredAlgorithms(options).filter(
 		(alg) => capabilities?.get(alg)?.available ?? alg === primary,
 	);

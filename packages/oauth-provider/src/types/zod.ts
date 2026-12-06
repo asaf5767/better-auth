@@ -192,6 +192,8 @@ export const verificationValueSchema = z
 	})
 	.passthrough();
 
+export const idTokenSignedResponseAlgSchema = z.string().regex(/^\S+$/);
+
 /**
  * Request body accepted at `POST /oauth2/register` (RFC 7591 §2 client
  * metadata). This is the single source of truth for the registration contract:
@@ -205,8 +207,6 @@ export const verificationValueSchema = z
  *
  * @see https://datatracker.ietf.org/doc/html/rfc7591#section-2
  */
-export const idTokenSignedResponseAlgSchema = z.string().regex(/^\S+$/);
-
 export const clientRegistrationRequestSchema = z.object({
 	redirect_uris: z.array(RedirectUriSyntaxSchema).min(1).optional(),
 	scope: z.string().optional(),

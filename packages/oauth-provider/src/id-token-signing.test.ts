@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { DBAdapter } from "@better-auth/core/db/adapter";
+import { memoryAdapter } from "@better-auth/memory-adapter";
 import { APIError } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import { getMigrations } from "better-auth/db/migration";
@@ -88,7 +90,7 @@ type ClientBody = Omit<Partial<OAuthClient>, "application_type"> & {
 };
 
 async function createProvider(
-	jwtOptions: JwtOptions,
+	jwtOptions: JwtOptions | undefined,
 	providerOptions: Partial<OAuthOptions<Scope[]>> = {},
 	provisionAdditionalKeys = true,
 	testWith: "sqlite" | "postgres" = "sqlite",
@@ -100,7 +102,7 @@ async function createProvider(
 			trustedOrigins: ["https://rp.example.com"],
 			logger: { level: "warn", log },
 			plugins: [
-				jwt(jwtOptions),
+				...(jwtOptions ? [jwt(jwtOptions)] : []),
 				oauthProvider({
 					loginPage: "/login",
 					consentPage: "/consent",
@@ -114,7 +116,12 @@ async function createProvider(
 	const { auth, client } = instance;
 	const { headers } = await instance.signInWithTestUser();
 	const context = await auth.$context;
-	if (provisionAdditionalKeys && !jwtOptions.adapter && !jwtOptions.jwt?.sign) {
+	if (
+		provisionAdditionalKeys &&
+		jwtOptions &&
+		!jwtOptions.adapter &&
+		!jwtOptions.jwt?.sign
+	) {
 		for (const { alg } of jwtOptions.jwks?.keyPairConfigs ?? []) {
 			await signJWT({ context } as GenericEndpointContext, {
 				options: jwtOptions,
@@ -1099,7 +1106,8 @@ describe("id_token_signed_response_alg", () => {
 			expect(await adapter.count({ model: "jwks" })).toBe(1);
 		});
 
-		it("publishes a newly provisioned signing algorithm through the public metadata helper", async () => {
+		/** @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata */
+		it("caches stored-key discovery results until their retry or refresh interval", async () => {
 			const jwtOptions: JwtOptions = {
 				jwks: {
 					keyPairConfig: { alg: "RS256" },
@@ -1109,29 +1117,55 @@ describe("id_token_signed_response_alg", () => {
 			const { auth, context } = await createProvider(jwtOptions, {}, false);
 			const ctx = { context } as GenericEndpointContext;
 			const options = context.getPlugin("oauth-provider")!.options;
+			const findMany = vi.spyOn(context.adapter, "findMany");
+			const jwksReads = () =>
+				findMany.mock.calls.filter(([query]) => query.model === "jwks").length;
 
 			expect(
 				oidcServerMetadata(ctx, options).id_token_signing_alg_values_supported,
 			).toEqual(["RS256"]);
-			expect(await auth.api.getOAuthServerConfig()).toMatchObject({
-				id_token_signing_alg_values_supported: ["RS256"],
-			});
-
-			await signJWT(ctx, {
-				options: jwtOptions,
-				payload: {},
-				signingAlgorithm: "ES256",
-			});
 			vi.useFakeTimers({ toFake: ["Date"] });
 			try {
-				vi.setSystemTime(Date.now() + 120_000);
+				const initialTime = Date.now();
+				expect(await auth.api.getOAuthServerConfig()).toMatchObject({
+					id_token_signing_alg_values_supported: ["RS256"],
+				});
+				expect(jwksReads()).toBe(2);
+				await signJWT(ctx, {
+					options: jwtOptions,
+					payload: {},
+					signingAlgorithm: "ES256",
+				});
+				const readsAfterProvisioning = jwksReads();
+
+				vi.setSystemTime(initialTime + 4_999);
+				expect(await auth.api.getOpenIdConfig()).toMatchObject({
+					id_token_signing_alg_values_supported: ["RS256"],
+				});
+				expect(jwksReads()).toBe(readsAfterProvisioning);
+
+				vi.setSystemTime(initialTime + 5_000);
 				const metadata = await resolveOidcServerMetadata(ctx, options);
 				expect(metadata.id_token_signing_alg_values_supported).toEqual([
 					"RS256",
 					"ES256",
 				]);
+				expect(jwksReads()).toBe(readsAfterProvisioning + 1);
 				expect(oidcServerMetadata(ctx, options)).toEqual(metadata);
 				expect(await auth.api.getOpenIdConfig()).toEqual(metadata);
+				expect(jwksReads()).toBe(readsAfterProvisioning + 1);
+
+				await context.adapter.deleteMany({
+					model: "jwks",
+					where: [{ field: "alg", value: "ES256" }],
+				});
+				vi.setSystemTime(initialTime + 64_999);
+				expect(await auth.api.getOpenIdConfig()).toEqual(metadata);
+				vi.setSystemTime(initialTime + 65_000);
+				expect(oidcServerMetadata(ctx, options)).toEqual(metadata);
+				expect(await auth.api.getOpenIdConfig()).toMatchObject({
+					id_token_signing_alg_values_supported: ["RS256"],
+				});
 			} finally {
 				vi.useRealTimers();
 			}
@@ -1211,8 +1245,9 @@ describe("id_token_signed_response_alg", () => {
 			expect(keys.map(({ alg }) => alg)).toEqual(["EdDSA"]);
 		});
 
+		/** @see https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation */
 		it("accepts only HS256 without the JWT plugin and signs with the client secret", async () => {
-			const provider = await createProvider(builtInSigner, {
+			const provider = await createProvider(undefined, {
 				disableJwtPlugin: true,
 				storeClientSecret: "encrypted",
 			});
@@ -1243,7 +1278,14 @@ describe("id_token_signed_response_alg", () => {
 				(await provider.auth.api.getOpenIdConfig())
 					.id_token_signing_alg_values_supported,
 			).toEqual(["HS256"]);
-			expect(decodeProtectedHeader(data!.id_token).alg).toBe("HS256");
+			expect(provider.context.getPlugin("jwt")).toBeNull();
+			await expect(
+				jwtVerify(
+					data!.id_token,
+					new TextEncoder().encode(created.client_secret!),
+					{ algorithms: ["HS256"] },
+				),
+			).resolves.toMatchObject({ protectedHeader: { alg: "HS256" } });
 		});
 	});
 
@@ -1255,6 +1297,56 @@ describe("id_token_signed_response_alg", () => {
 				keyPairConfigs: [{ alg: "ES256" }],
 			},
 		} as const satisfies Pick<JwtOptions, "jwks">;
+
+		/** @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata */
+		it("checks each auth instance's signer even when both instances share an adapter", async () => {
+			const createAdapter = memoryAdapter({});
+			let adapter: DBAdapter | undefined;
+			const boot = (jwtOptions: JwtOptions) =>
+				getTestInstance(
+					{
+						baseURL: authServerBaseUrl,
+						database: (options) => (adapter ??= createAdapter(options)),
+						plugins: [
+							jwt(jwtOptions),
+							oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+						],
+					},
+					{ disableTestUser: true },
+				);
+			const sign = vi.fn(
+				(
+					payload: JWTPayload,
+					_header?: unknown,
+					options?: { signingAlgorithm?: string },
+				) =>
+					`${encodeJwtPart({ alg: options?.signingAlgorithm })}.${encodeJwtPart(payload)}.sig`,
+			);
+			const first = await boot({ ...customSigner, jwt: { sign } });
+			const secondSign = vi.fn(
+				(payload: JWTPayload) =>
+					`${encodeJwtPart({ alg: "RS256" })}.${encodeJwtPart(payload)}.sig`,
+			);
+			const second = await boot({
+				...customSigner,
+				jwt: { sign: secondSign },
+			});
+
+			expect((await second.auth.$context).adapter).toBe(
+				(await first.auth.$context).adapter,
+			);
+			expect(await first.auth.api.getOpenIdConfig()).toMatchObject({
+				id_token_signing_alg_values_supported: ["RS256", "ES256"],
+			});
+			expect(await second.auth.api.getOpenIdConfig()).toMatchObject({
+				id_token_signing_alg_values_supported: ["RS256"],
+			});
+			expect(await first.auth.api.getOpenIdConfig()).toMatchObject({
+				id_token_signing_alg_values_supported: ["RS256", "ES256"],
+			});
+			expect(sign).toHaveBeenCalledTimes(2);
+			expect(secondSign).toHaveBeenCalledTimes(2);
+		});
 
 		it.for(["/oauth2/register", "/oauth2/update-client"] as const)(
 			"rechecks a previously available signer at %s",
