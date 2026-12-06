@@ -7,7 +7,10 @@ import type {
 	SchemaClient,
 	Scope,
 } from "@better-auth/oauth-provider";
-import { getExtensionClientMetadataFields } from "@better-auth/oauth-provider/internal";
+import {
+	getClientMetadataDocumentValidatedAt,
+	getExtensionClientMetadataFields,
+} from "@better-auth/oauth-provider/internal";
 import { toExpJWT } from "better-auth/plugins";
 import { APIError } from "better-call";
 import type { MetadataDocumentResponseCacheHeaders } from "./client-store";
@@ -964,14 +967,19 @@ function createResolverState(
 		const storedClientWithinStaleBound = () => {
 			const terminal = terminalFailures.get(clientId);
 			if (
-				!existingClient?.updatedAt ||
+				!existingClient ||
 				staleIfErrorMs === null ||
 				(terminal && !terminal.savedBy?.has(ctx.context.adapter))
 			) {
 				return null;
 			}
-			const validatedAtMs = new Date(existingClient.updatedAt).getTime();
-			if (validatedAtMs <= terminalFailureEvictedAtMs) return null;
+			const validatedAtMs =
+				getClientMetadataDocumentValidatedAt(existingClient);
+			if (
+				validatedAtMs === undefined ||
+				validatedAtMs <= terminalFailureEvictedAtMs
+			)
+				return null;
 			return Date.now() - validatedAtMs <= staleIfErrorMs
 				? existingClient
 				: null;

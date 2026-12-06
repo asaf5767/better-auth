@@ -12,6 +12,10 @@ import {
 	getSupportedAuthMethods,
 	getSupportedGrantTypes,
 } from "./extensions";
+import {
+	getIdTokenSigningAlgorithms,
+	refreshIdTokenSigningAlgorithms,
+} from "./id-token-signing";
 import { validateIssuerUrl } from "./issuer";
 import {
 	isPushedAuthorizationRequestEnabled,
@@ -199,17 +203,11 @@ export function oidcServerMetadata(
 			? ["public", "pairwise"]
 			: ["public"],
 		acr_values_supported: getAcrValuesSupported(opts),
-		id_token_signing_alg_values_supported: (() => {
-			if (opts.disableJwtPlugin) return ["HS256" as const];
-			// Advertise every algorithm the plugin can sign with: the primary
-			// keyPairConfig.alg plus every alg declared in keyPairConfigs[]
-			// (lazy-minted on demand for per-resource signing pins).
-			// Deduplicated so overlapping declarations don't produce repeats.
-			const primary = jwtPluginOptions?.jwks?.keyPairConfig?.alg ?? "EdDSA";
-			const extras =
-				jwtPluginOptions?.jwks?.keyPairConfigs?.map((c) => c.alg) ?? [];
-			return Array.from(new Set<JWSAlgorithms>([primary, ...extras]));
-		})(),
+		id_token_signing_alg_values_supported: getIdTokenSigningAlgorithms(
+			ctx,
+			opts,
+			jwtPluginOptions,
+		),
 		end_session_endpoint: getAuthEndpointUrl(ctx, "/oauth2/end-session"),
 		request_parameter_supported: false,
 		request_uri_parameter_supported: false,
@@ -227,6 +225,14 @@ export function oidcServerMetadata(
 		"openid-configuration",
 		metadata,
 	);
+}
+
+export async function resolveOidcServerMetadata(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+) {
+	await refreshIdTokenSigningAlgorithms(ctx, opts);
+	return oidcServerMetadata(ctx, opts);
 }
 
 // Cache for 15s with a short stale window; metadata rarely changes.

@@ -1,4 +1,8 @@
-import { createAuthEndpoint, sessionMiddleware } from "better-auth/api";
+import {
+	APIError,
+	createAuthEndpoint,
+	sessionMiddleware,
+} from "better-auth/api";
 import * as z from "zod";
 import { publicSessionMiddleware } from "../middleware";
 import { createOAuthEndpoint } from "../oauth-endpoint";
@@ -6,6 +10,7 @@ import { createOAuthClientEndpoint } from "../register";
 import type { OAuthOptions, Scope } from "../types";
 import {
 	clientJwksSchema,
+	idTokenSignedResponseAlgSchema,
 	RedirectUriSyntaxSchema,
 	ResourceUriSchema,
 	SafeUrlSchema,
@@ -23,11 +28,28 @@ import {
 const tokenEndpointAuthMethodSchema = z.string().trim().min(1);
 const grantTypesSchema = z.array(z.string().trim().min(1)).min(1);
 
+function mapIdTokenAlgorithmValidation({
+	issues,
+}: {
+	issues: readonly { path?: readonly unknown[] }[];
+}) {
+	if (
+		issues.some(({ path }) => path?.at(-1) === "id_token_signed_response_alg")
+	) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_client_metadata",
+			error_description:
+				"id_token_signed_response_alg must be a non-empty algorithm name without whitespace",
+		});
+	}
+}
+
 export const adminCreateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 	createAuthEndpoint(
 		"/admin/oauth2/create-client",
 		{
 			method: "POST",
+			onValidationError: mapIdTokenAlgorithmValidation,
 			body: z.object({
 				redirect_uris: z.array(RedirectUriSyntaxSchema).min(1).optional(),
 				scope: z.string().optional(),
@@ -50,6 +72,7 @@ export const adminCreateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 				frontchannel_logout_session_required: z.boolean().optional(),
 				token_endpoint_auth_method: tokenEndpointAuthMethodSchema.optional(),
 				application_type: z.enum(["web", "native"]).optional(),
+				id_token_signed_response_alg: idTokenSignedResponseAlgSchema.optional(),
 				jwks: clientJwksSchema.optional(),
 				jwks_uri: z.string().optional(),
 				grant_types: grantTypesSchema.optional(),
@@ -241,6 +264,7 @@ export const createOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		{
 			method: "POST",
 			use: [sessionMiddleware],
+			onValidationError: mapIdTokenAlgorithmValidation,
 			body: z.object({
 				redirect_uris: z.array(RedirectUriSyntaxSchema).min(1).optional(),
 				scope: z.string().optional(),
@@ -263,6 +287,7 @@ export const createOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 				frontchannel_logout_session_required: z.boolean().optional(),
 				token_endpoint_auth_method: tokenEndpointAuthMethodSchema.optional(),
 				application_type: z.enum(["web", "native"]).optional(),
+				id_token_signed_response_alg: idTokenSignedResponseAlgSchema.optional(),
 				jwks: clientJwksSchema.optional(),
 				jwks_uri: z.string().optional(),
 				grant_types: grantTypesSchema.optional(),
@@ -510,6 +535,7 @@ export const adminUpdateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/admin/oauth2/update-client",
 		{
 			method: "PATCH",
+			onValidationError: mapIdTokenAlgorithmValidation,
 			body: z.object({
 				client_id: z.string(),
 				update: z.object({
@@ -536,6 +562,8 @@ export const adminUpdateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 					// token_endpoint_auth_method is immutable because changing the
 					// registered authentication method also changes credential handling.
 					application_type: z.enum(["web", "native"]).optional(),
+					id_token_signed_response_alg:
+						idTokenSignedResponseAlgSchema.nullish(),
 					grant_types: grantTypesSchema.optional(),
 					client_credentials_scopes: z
 						.array(z.string().trim().min(1))
@@ -573,6 +601,7 @@ export const updateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		{
 			method: "POST",
 			use: [sessionMiddleware],
+			onValidationError: mapIdTokenAlgorithmValidation,
 			body: z.object({
 				client_id: z.string(),
 				update: z.object({
@@ -599,6 +628,8 @@ export const updateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 					// token_endpoint_auth_method is immutable because changing the
 					// registered authentication method also changes credential handling.
 					application_type: z.enum(["web", "native"]).optional(),
+					id_token_signed_response_alg:
+						idTokenSignedResponseAlgSchema.nullish(),
 					grant_types: grantTypesSchema.optional(),
 					response_types: z.array(z.enum(["code"])).optional(),
 				}),

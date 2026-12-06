@@ -140,7 +140,7 @@ export interface CimdMetadataResolverOptions {
 	metadataRevalidationInterval?: number | string;
 	/**
 	 * Keep serving a stored client for up to this long after it was last
-	 * validated (its `updatedAt`) when refreshing its metadata document fails
+	 * validated when refreshing its metadata document fails
 	 * transiently: the fetch times out after its host name resolved, the
 	 * connection fails with a known error code, or the server answers with
 	 * HTTP 500, 502, 503, or 504. If a fetch policy limit or the Node DNS

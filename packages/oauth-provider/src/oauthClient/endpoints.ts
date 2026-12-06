@@ -3,6 +3,12 @@ import { APIError, getSessionFromCtx } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import type { ClientJwks } from "../client-jwks";
 import { assertValidClientJwks } from "../client-jwks";
+import {
+	getClientIdTokenSigningAlg,
+	getClientMetadataDocumentValidatedAt,
+	stripReservedOAuthClientMetadataExtensions,
+	toStoredClientMetadata,
+} from "../client-metadata";
 import { getEndpointUrl } from "../dpop";
 import type { OAuthClientRegistrationMetadata } from "../register";
 import {
@@ -35,6 +41,7 @@ import {
 	validateClientCredentialsScopes,
 } from "./client-credentials";
 import { assertClientPrivileges } from "./privileges";
+import { MAX_CLIENT_UPDATE_ATTEMPTS, updateOAuthClientRow } from "./revision";
 
 type OAuthClientUpdate = Omit<
 	OAuthClientRegistrationMetadata,
@@ -43,8 +50,10 @@ type OAuthClientUpdate = Omit<
 	| "resources"
 	| "backchannel_logout_uri"
 	| "frontchannel_logout_uri"
+	| "id_token_signed_response_alg"
 > & {
 	application_type?: "web" | "native";
+	id_token_signed_response_alg?: string | null;
 	client_credentials_scopes?: string[];
 	/** `null` removes the URI and `backchannel_logout_session_required`. */
 	backchannel_logout_uri?: string | null;
@@ -209,33 +218,25 @@ export async function deleteClientEndpoint(
 	});
 }
 
+type OAuthClientUpdateContext = GenericEndpointContext & {
+	body: {
+		client_id: string;
+		update: OAuthClientUpdate;
+	};
+};
+
 export function updateClientEndpoint(
-	ctx: GenericEndpointContext & {
-		body: {
-			client_id: string;
-			update: OAuthClientUpdate;
-		};
-	},
+	ctx: OAuthClientUpdateContext,
 	opts: OAuthOptions<Scope[]>,
 	settings: { admin: true },
 ): Promise<OAuthClientAdministrativeResponse>;
 export function updateClientEndpoint(
-	ctx: GenericEndpointContext & {
-		body: {
-			client_id: string;
-			update: OAuthClientUpdate;
-		};
-	},
+	ctx: OAuthClientUpdateContext,
 	opts: OAuthOptions<Scope[]>,
 	settings?: { admin?: false },
 ): Promise<OAuthClientRegistrationResponse>;
 export async function updateClientEndpoint(
-	ctx: GenericEndpointContext & {
-		body: {
-			client_id: string;
-			update: OAuthClientUpdate;
-		};
-	},
+	ctx: OAuthClientUpdateContext,
 	opts: OAuthOptions<Scope[]>,
 	settings?: { admin?: boolean },
 ): Promise<
@@ -254,6 +255,23 @@ export async function updateClientEndpoint(
 	const clientId = ctx.body.client_id;
 	assertNotTrustedClient(opts, clientId);
 
+	for (let attempt = 0; attempt < MAX_CLIENT_UPDATE_ATTEMPTS; attempt++) {
+		const updated = await tryUpdateClient(ctx, opts, session, settings);
+		if (updated) return updated;
+	}
+	throw new APIError("CONFLICT", {
+		error_description: "client changed during the update",
+		error: "invalid_client_metadata",
+	});
+}
+
+async function tryUpdateClient(
+	ctx: OAuthClientUpdateContext,
+	opts: OAuthOptions<Scope[]>,
+	session: NonNullable<Awaited<ReturnType<typeof getSessionFromCtx>>>,
+	settings: { admin?: boolean } | undefined,
+) {
+	const clientId = ctx.body.client_id;
 	const client = await getClient(ctx, opts, clientId);
 	if (!client) {
 		throw new APIError("NOT_FOUND", {
@@ -264,6 +282,7 @@ export async function updateClientEndpoint(
 
 	const {
 		client_credentials_scopes: rawClientCredentialsScopes,
+		id_token_signed_response_alg: requestedAlgorithm,
 		backchannel_logout_uri: backchannelLogoutUri,
 		frontchannel_logout_uri: frontchannelLogoutUri,
 		...otherUpdates
@@ -281,6 +300,7 @@ export async function updateClientEndpoint(
 	};
 	const hasUpdates =
 		Object.keys(updates).length > 0 ||
+		requestedAlgorithm !== undefined ||
 		clearsBackchannelLogout ||
 		clearsFrontchannelLogout;
 	const ownsClient = client.userId
@@ -296,6 +316,7 @@ export async function updateClientEndpoint(
 		settings?.admin &&
 		(rawClientCredentialsScopes !== undefined ||
 			enableEndSession !== undefined) &&
+		requestedAlgorithm === undefined &&
 		Object.keys(clientUpdates).length === 0 &&
 		!clearsBackchannelLogout &&
 		!clearsFrontchannelLogout;
@@ -371,6 +392,8 @@ export async function updateClientEndpoint(
 		// the client; the effective metadata is passed explicitly below.
 		...schemaToOAuth({ ...client, metadata: undefined }),
 		...updates,
+		// Check signing availability only when the request specifies a pin.
+		id_token_signed_response_alg: requestedAlgorithm ?? undefined,
 		// An update's `metadata` replaces the stored object.
 		metadata: updates.metadata ?? parseClientMetadata(client.metadata),
 	};
@@ -392,6 +415,7 @@ export async function updateClientEndpoint(
 				? "clientMetadataDocument"
 				: undefined,
 			clientDiscoveryId: client.clientDiscoveryId ?? undefined,
+			hasClientSecret: Boolean(client.clientSecret),
 		});
 	} else if (rawClientCredentialsScopes !== undefined && client.jwksUri) {
 		await assertClientRegistrationJwksUri(client.jwksUri, opts, {
@@ -454,18 +478,29 @@ export async function updateClientEndpoint(
 		schemaUpdates.frontchannelLogoutUri = null;
 		schemaUpdates.frontchannelLogoutSessionRequired = null;
 	}
-	// oauthToSchema drops a replacement that is empty after stripping reserved
-	// keys; clear the column so storage matches what was validated.
-	if (updates.metadata !== undefined && schemaUpdates.metadata === undefined) {
-		schemaUpdates.metadata = null;
+	if (updates.metadata !== undefined || requestedAlgorithm !== undefined) {
+		schemaUpdates.metadata =
+			toStoredClientMetadata(
+				updates.metadata === undefined
+					? parseClientMetadata(client.metadata)
+					: stripReservedOAuthClientMetadataExtensions(updates.metadata),
+				requestedAlgorithm === undefined
+					? getClientIdTokenSigningAlg(client)
+					: (requestedAlgorithm ?? undefined),
+				client.clientDiscoveryId
+					? getClientMetadataDocumentValidatedAt(client)
+					: undefined,
+			) ?? null;
 	}
-	if (
-		!finalGrantTypes.includes("client_credentials") ||
-		finalTokenEndpointAuthMethod === "none"
+	if (clientCredentialsScopes !== undefined) {
+		schemaUpdates.clientCredentialsScopes = clientCredentialsScopes;
+	} else if (
+		(updates.grant_types !== undefined ||
+			updates.token_endpoint_auth_method !== undefined) &&
+		(!finalGrantTypes.includes("client_credentials") ||
+			finalTokenEndpointAuthMethod === "none")
 	) {
 		schemaUpdates.clientCredentialsScopes = [];
-	} else if (clientCredentialsScopes !== undefined) {
-		schemaUpdates.clientCredentialsScopes = clientCredentialsScopes;
 	}
 	if (updates.token_endpoint_auth_method) {
 		if (updates.token_endpoint_auth_method === "private_key_jwt") {
@@ -488,31 +523,17 @@ export async function updateClientEndpoint(
 		}
 	}
 
-	const updatedClient = await ctx.context.adapter.update<SchemaClient<Scope[]>>(
-		{
-			model: "oauthClient",
-			where: [
-				{
-					field: "clientId",
-					value: clientId,
-				},
-			],
-			update: {
-				...schemaUpdates,
-				// A discovered client's `updatedAt` records when its document was last
-				// validated, which bounds how long it can be served stale.
-				...(client.clientDiscoveryId
-					? {}
-					: { updatedAt: new Date(Math.floor(Date.now() / 1000) * 1000) }),
-			},
-		},
-	);
-	if (!updatedClient) {
-		throw new APIError("INTERNAL_SERVER_ERROR", {
-			error_description: "unable to update client",
-			error: "invalid_client",
-		});
+	if (!client.clientDiscoveryId) {
+		schemaUpdates.updatedAt = new Date(Math.floor(Date.now() / 1000) * 1000);
 	}
+	const updatedClient = await updateOAuthClientRow(
+		ctx.context.adapter,
+		opts.schema?.oauthClient?.modelName ?? "oauthClient",
+		[{ field: "clientId", value: clientId }],
+		client,
+		schemaUpdates,
+	);
+	if (!updatedClient) return null;
 	// Never return @internal client_secret
 	const res = schemaToOAuth(updatedClient);
 	res.client_secret = undefined;
@@ -544,6 +565,22 @@ export async function rotateClientSecretEndpoint(
 	const clientId = ctx.body.client_id;
 	assertNotTrustedClient(opts, clientId);
 
+	for (let attempt = 0; attempt < MAX_CLIENT_UPDATE_ATTEMPTS; attempt++) {
+		const rotated = await tryRotateClientSecret(ctx, opts, session);
+		if (rotated) return rotated;
+	}
+	throw new APIError("CONFLICT", {
+		error_description: "client changed during secret rotation",
+		error: "invalid_client",
+	});
+}
+
+async function tryRotateClientSecret(
+	ctx: GenericEndpointContext & { body: { client_id: string } },
+	opts: OAuthOptions<Scope[]>,
+	session: NonNullable<Awaited<ReturnType<typeof getSessionFromCtx>>>,
+) {
+	const clientId = ctx.body.client_id;
 	const client = await getClient(ctx, opts, clientId);
 	if (!client) {
 		throw new APIError("NOT_FOUND", {
@@ -574,28 +611,17 @@ export async function rotateClientSecretEndpoint(
 	const storedClientSecret = clientSecret
 		? await storeClientSecret(ctx, opts, clientSecret)
 		: undefined;
-	const updatedClient = await ctx.context.adapter.update<SchemaClient<Scope[]>>(
+	const updatedClient = await updateOAuthClientRow(
+		ctx.context.adapter,
+		opts.schema?.oauthClient?.modelName ?? "oauthClient",
+		[{ field: "clientId", value: clientId }],
+		client,
 		{
-			model: "oauthClient",
-			where: [
-				{
-					field: "clientId",
-					value: clientId,
-				},
-			],
-			update: {
-				clientSecret: storedClientSecret,
-				updatedAt: new Date(Math.floor(Date.now() / 1000) * 1000),
-			},
+			clientSecret: storedClientSecret,
+			updatedAt: new Date(Math.floor(Date.now() / 1000) * 1000),
 		},
 	);
-
-	if (!updatedClient) {
-		throw new APIError("INTERNAL_SERVER_ERROR", {
-			error_description: "unable to update client",
-			error: "invalid_client",
-		});
-	}
+	if (!updatedClient) return null;
 
 	return schemaToOAuth({
 		...updatedClient,
@@ -647,29 +673,36 @@ export async function rotateClientKeysEndpoint(
 		},
 	);
 
-	const updated = await ctx.context.adapter.incrementOne<SchemaClient<Scope[]>>(
-		{
-			model: "oauthClient",
-			where: [
-				{ field: "clientId", value: client.clientId },
-				{ field: "jwks", value: client.jwks! },
-			],
-			increment: {},
-			set: {
-				jwks: JSON.stringify(body.jwks),
-				updatedAt: new Date(),
-			},
-		},
-	);
-	if (!updated) {
-		throw new APIError("CONFLICT", {
-			error: "invalid_request",
-			error_description:
-				"client keys changed while rotating; retry with a fresh client assertion",
-		});
+	const adapter = ctx.context.adapter;
+	const model = opts.schema?.oauthClient?.modelName ?? "oauthClient";
+	const where = [
+		{ field: "clientId", value: client.clientId },
+		{ field: "jwks", value: client.jwks! },
+		{ field: "tokenEndpointAuthMethod", value: "private_key_jwt" },
+	];
+	const changes = { jwks: JSON.stringify(body.jwks), updatedAt: new Date() };
+	for (let attempt = 0; attempt < MAX_CLIENT_UPDATE_ATTEMPTS; attempt++) {
+		const current = attempt
+			? await adapter.findOne<SchemaClient<Scope[]>>({ model, where })
+			: client;
+		if (
+			!current ||
+			current.disabled ||
+			current.jwksUri ||
+			current.clientDiscoveryId
+		) {
+			break;
+		}
+		if (await updateOAuthClientRow(adapter, model, where, current, changes)) {
+			return { client_id: client.clientId, jwks: body.jwks };
+		}
 	}
 
-	return { client_id: client.clientId, jwks: body.jwks };
+	throw new APIError("CONFLICT", {
+		error: "invalid_request",
+		error_description:
+			"client keys changed while rotating; retry with a fresh client assertion",
+	});
 }
 
 function assertRotatable(

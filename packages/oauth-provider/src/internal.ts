@@ -11,7 +11,10 @@ export {
 	type PublicClientJwksValidationResult,
 	validatePublicClientJwks,
 } from "./client-jwks";
-export { isForbiddenCimdClientMetadataField } from "./client-metadata";
+export {
+	getClientMetadataDocumentValidatedAt,
+	isForbiddenCimdClientMetadataField,
+} from "./client-metadata";
 export { withExposedHeaders } from "./dpop";
 export { getExtensionClientMetadataFields } from "./extensions";
 export { getLocalIntrospection } from "./introspect";

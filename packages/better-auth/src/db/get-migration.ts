@@ -529,6 +529,17 @@ function hasStaticColumnDefault(field: DBFieldAttribute) {
 	);
 }
 
+function getStaticColumnDefault(
+	field: DBFieldAttribute,
+	dbType: KyselyDatabaseType,
+) {
+	const value = field.defaultValue;
+	return typeof value === "boolean" &&
+		(dbType === "sqlite" || dbType === "mssql")
+		? Number(value)
+		: value;
+}
+
 async function tableHasRows(
 	db: Kysely<Record<string, Record<string, unknown>>>,
 	dbType: KyselyDatabaseType,
@@ -1083,15 +1094,7 @@ export async function getMigrations(
 							col = col.defaultTo(sql`CURRENT_TIMESTAMP`);
 						}
 					} else if (staticDefault) {
-						// Booleans map to 1/0 on engines without a native boolean type.
-						col = col.defaultTo(
-							typeof field.defaultValue === "boolean" &&
-								(dbType === "sqlite" || dbType === "mssql")
-								? field.defaultValue
-									? 1
-									: 0
-								: field.defaultValue,
-						);
+						col = col.defaultTo(getStaticColumnDefault(field, dbType));
 					}
 					return col;
 				});
@@ -1156,6 +1159,8 @@ export async function getMigrations(
 						} else {
 							col = col.defaultTo(sql`CURRENT_TIMESTAMP`);
 						}
+					} else if (field.databaseDefault && hasStaticColumnDefault(field)) {
+						col = col.defaultTo(getStaticColumnDefault(field, dbType));
 					}
 					return col;
 				});

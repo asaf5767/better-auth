@@ -390,7 +390,7 @@ describe("oauth back-channel logout", async () => {
 		transactionAccessTokenId?: string;
 	}) {
 		const response = await fetch(
-			`${baseUrl}/api/auth/test/transactional-session-revocation`,
+			new URL("/api/auth/test/transactional-session-revocation", server.url),
 			{
 				method: "POST",
 				headers: { "Content-Type": "application/json" },

@@ -205,6 +205,8 @@ export const verificationValueSchema = z
  *
  * @see https://datatracker.ietf.org/doc/html/rfc7591#section-2
  */
+export const idTokenSignedResponseAlgSchema = z.string().regex(/^\S+$/);
+
 export const clientRegistrationRequestSchema = z.object({
 	redirect_uris: z.array(RedirectUriSyntaxSchema).min(1).optional(),
 	scope: z.string().optional(),
@@ -234,6 +236,9 @@ export const clientRegistrationRequestSchema = z.object({
 	// client authentication.
 	application_type: z.enum(["web", "native"]).optional(),
 	subject_type: z.enum(["public", "pairwise"]).optional(),
+	// OIDC Registration §2: an open string, checked against the algorithms
+	// this server signs ID tokens with.
+	id_token_signed_response_alg: idTokenSignedResponseAlgSchema.optional(),
 	// RFC 9449 §5.2: client asks for DPoP-bound access tokens.
 	dpop_bound_access_tokens: z.boolean().optional(),
 	// RFC 9126 §6: client accepts authorization requests only through PAR.

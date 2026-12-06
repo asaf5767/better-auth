@@ -18,7 +18,11 @@ import {
 import { generateRandomString } from "better-auth/crypto";
 import { toExpJWT } from "better-auth/plugins";
 import { assertValidClientJwks } from "./client-jwks";
-import { stripReservedOAuthClientMetadataExtensions } from "./client-metadata";
+import {
+	getClientIdTokenSigningAlg,
+	stripReservedOAuthClientMetadataExtensions,
+	toStoredClientMetadata,
+} from "./client-metadata";
 import {
 	getClientDiscoveries,
 	getExtensionClientMetadataFields,
@@ -28,11 +32,16 @@ import {
 	isExtensionTokenEndpointAuthMethod,
 	validateExtensionClientMetadata,
 } from "./extensions";
+import { assertIdTokenSigningAlgSupported } from "./id-token-signing";
 import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
 } from "./oauthClient/client-credentials";
 import { assertClientPrivileges } from "./oauthClient/privileges";
+import {
+	MAX_CLIENT_UPDATE_ATTEMPTS,
+	updateOAuthClientRow,
+} from "./oauthClient/revision";
 import { assertResourcePrivileges } from "./oauthResource/privileges";
 import { isPushedAuthorizationRequestEnabled } from "./par";
 import { getResource } from "./resources";
@@ -670,6 +679,7 @@ export async function checkOAuthClient(
 		 * metadata it saves, as a metadata document refresh does.
 		 */
 		skipExtensionValidation?: boolean;
+		hasClientSecret?: boolean;
 	},
 ) {
 	const isClientMetadataDocument =
@@ -1009,6 +1019,17 @@ export async function checkOAuthClient(
 					"frontchannel_logout_uri must use the scheme, host, and port of a registered redirect_uri",
 			});
 		}
+	}
+
+	if (clientWithDefaults.id_token_signed_response_alg !== undefined) {
+		await assertIdTokenSigningAlgSupported(
+			settings?.ctx,
+			opts,
+			clientWithDefaults.id_token_signed_response_alg,
+			settings?.hasClientSecret ??
+				(tokenEndpointAuthMethod === "client_secret_basic" ||
+					tokenEndpointAuthMethod === "client_secret_post"),
+		);
 	}
 
 	if (!settings?.skipExtensionValidation) {
@@ -1374,35 +1395,13 @@ async function persistOAuthClientRegistration(
 			let storedClient: SchemaClient<Scope[]>;
 			let created = false;
 			if (existingClient) {
-				// Read the row as it is now, inside the transaction, rather than
-				// as read before the document fetch, so a logout grant or admin
-				// metadata change made meanwhile is honored, and validate the
-				// result before saving it. Without extensions, a refresh leaves
-				// metadata alone.
-				const currentClient = await adapter.findOne<SchemaClient<Scope[]>>({
-					model: clientModel,
-					where: [{ field: "clientId", value: clientId }],
-				});
-				if (currentClient?.enableEndSession) assertEndSessionOrigins();
-				let metadata: Record<string, unknown> | null | undefined;
-				if (hasExtensionClientMetadata(opts)) {
-					const extensionFields = getExtensionClientMetadataFields(opts);
-					const merged = stripReservedOAuthClientMetadataExtensions(
-						mergeDocumentExtensionMetadata(
-							extensionFields,
-							currentClient?.metadata,
-							body.metadata,
-						),
-					);
-					await validateExtensionClientMetadata(opts, body, merged);
-					if (extensionFields.size > 0) {
-						metadata = merged && Object.keys(merged).length > 0 ? merged : null;
-					}
-				}
 				// Server-owned fields (disabled, consent and logout settings, the
 				// ceiling) can change while this refresh fetches metadata, so the
 				// refresh never writes them.
 				const {
+					clientId: _clientId,
+					clientDiscoveryId: _discoveryId,
+					createdAt: _createdAt,
 					clientCredentialsScopes: _ceiling,
 					disabled: _disabled,
 					skipConsent: _skipConsent,
@@ -1417,31 +1416,67 @@ async function persistOAuthClientRegistration(
 						refreshed[field] ?? clearedDocumentFieldValue(field),
 					]),
 				);
-				const updatedClient = await adapter.update<SchemaClient<Scope[]>>({
-					model: clientModel,
-					where: [
-						{ field: "clientId", value: clientId },
+				const hasExtensionMetadata = hasExtensionClientMetadata(opts);
+				const extensionFields = getExtensionClientMetadataFields(opts);
+				// Rebuild document-owned fields against the same row revision the
+				// update guards, preserving operator edits made during the fetch.
+				const where = [
+					{ field: "clientId", value: clientId },
+					{ field: "clientDiscoveryId", value: clientDiscoveryId },
+				];
+				let updatedClient: SchemaClient<Scope[]> | null = null;
+				for (
+					let attempt = 0;
+					attempt < MAX_CLIENT_UPDATE_ATTEMPTS && !updatedClient;
+					attempt++
+				) {
+					const current = await adapter.findOne<SchemaClient<Scope[]>>({
+						model: clientModel,
+						where,
+					});
+					if (!current) {
+						throw new APIError("BAD_REQUEST", {
+							error: "invalid_client",
+							error_description: "client no longer exists",
+						});
+					}
+					if (current.enableEndSession) assertEndSessionOrigins();
+					const metadata = hasExtensionMetadata
+						? stripReservedOAuthClientMetadataExtensions(
+								mergeDocumentExtensionMetadata(
+									extensionFields,
+									current.metadata,
+									body.metadata,
+								),
+							)
+						: parseClientMetadata(current.metadata);
+					if (hasExtensionMetadata) {
+						await validateExtensionClientMetadata(opts, body, metadata);
+					}
+					updatedClient = await updateOAuthClientRow(
+						adapter,
+						clientModel,
+						where,
+						current,
 						{
-							field: "clientDiscoveryId",
-							value: clientDiscoveryId,
+							...refreshed,
+							...omittedDocumentFields,
+							sectorIdentifier: current.sectorIdentifier
+								? schema.sectorIdentifier
+								: null,
+							metadata: toStoredClientMetadata(
+								metadata,
+								body.id_token_signed_response_alg,
+								iat * 1000,
+							),
+							updatedAt: new Date(iat * 1000),
 						},
-					],
-					update: {
-						...refreshed,
-						...omittedDocumentFields,
-						metadata,
-						// A client stored without a sector keeps the host-derived one.
-						sectorIdentifier: existingClient.sectorIdentifier
-							? schema.sectorIdentifier
-							: null,
-						createdAt: existingClient.createdAt,
-						updatedAt: new Date(iat * 1000),
-					},
-				});
+					);
+				}
 				if (!updatedClient) {
-					throw new APIError("BAD_REQUEST", {
-						error: "invalid_client",
-						error_description: "client no longer exists",
+					throw new APIError("SERVICE_UNAVAILABLE", {
+						error: "server_error",
+						error_description: "client metadata changed during refresh",
 					});
 				}
 				storedClient = updatedClient;
@@ -1451,6 +1486,15 @@ async function persistOAuthClientRegistration(
 						model: clientModel,
 						data: {
 							...schema,
+							...(clientDiscoveryId
+								? {
+										metadata: toStoredClientMetadata(
+											parseClientMetadata(schema.metadata),
+											body.id_token_signed_response_alg,
+											iat * 1000,
+										),
+									}
+								: {}),
 							createdAt: new Date(iat * 1000),
 							updatedAt: new Date(iat * 1000),
 						},
@@ -1829,6 +1873,7 @@ export function oauthToSchema(
 		grant_types: grantTypes,
 		response_types: responseTypes,
 		application_type: applicationType,
+		id_token_signed_response_alg: idTokenSignedResponseAlg,
 		// Not Part of RFC7591 Spec
 		disabled,
 		skip_consent: skipConsent,
@@ -1861,11 +1906,10 @@ export function oauthToSchema(
 	}
 	const createdAt = _createdAt ? new Date(_createdAt * 1000) : undefined;
 	const scopes = _scope?.split(" ");
-	const metadataObj = stripReservedOAuthClientMetadataExtensions(
-		inputMetadata ?? {},
+	const metadata = toStoredClientMetadata(
+		stripReservedOAuthClientMetadataExtensions(inputMetadata),
+		idTokenSignedResponseAlg,
 	);
-	const metadata =
-		metadataObj && Object.keys(metadataObj).length ? metadataObj : undefined;
 
 	return {
 		// Important Fields
@@ -2020,6 +2064,7 @@ export function schemaToOAuth(input: SchemaClient<Scope[]>): OAuthClient {
 		grant_types: grantTypes ?? undefined,
 		response_types: responseTypes ?? undefined,
 		application_type: applicationType ?? undefined,
+		id_token_signed_response_alg: getClientIdTokenSigningAlg({ metadata }),
 		// Not Part of RFC7591 Spec
 		disabled: disabled ?? undefined,
 		skip_consent: skipConsent ?? undefined,

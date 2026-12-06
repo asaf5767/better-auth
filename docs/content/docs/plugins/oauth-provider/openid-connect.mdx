@@ -50,6 +50,36 @@ Every value in `scopes_supported` must also be in `scopes`, or the plugin fails 
 
 Better Auth advertises `acr_values_supported` from `authenticationContext.acrValuesSupported`, which defaults to `["0"]`. In OIDC Core, `"0"` means the authentication did not meet ISO/IEC 29115 level 1. To assert other classes, see [Authentication context](#authentication-context).
 
+## ID token signing
+
+A client can request a signing algorithm by setting [`id_token_signed_response_alg`](https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata) in its registration. The provider uses the selected algorithm for ID tokens and back-channel logout tokens. Clients that omit the field continue to use the JWT plugin's primary key.
+
+When upgrading an existing deployment, first apply the OAuth provider schema migration if your adapter requires one. Then upgrade every instance that issues tokens or writes client records before setting `id_token_signed_response_alg` in registrations, updates, or Client ID Metadata Documents (CIMD). Older instances can sign with the primary algorithm and erase the selection when replacing client metadata.
+
+To let clients select EdDSA while keeping RS256 as the default, configure the JWT plugin like this:
+
+```ts title="auth.ts"
+jwt({
+  jwks: {
+    keyPairConfig: { alg: "RS256" },
+    keyPairConfigs: [{ alg: "EdDSA" }],
+  },
+})
+```
+
+Provision an EdDSA signing key before clients request EdDSA. Discovery and client registration use existing keys for additional algorithms. The built-in keyring can provision its primary key during token signing. Check `id_token_signing_alg_values_supported` in the OpenID configuration before requesting an algorithm. The available algorithms depend on the JWT plugin, its key configuration, and the runtime. A custom `jwt.sign` callback owns the `kid`, signing key, and curve. It must honor the requested `signingAlgorithm` and use the configured curve for EdDSA. The provider checks its advertised signing algorithms and retries failed checks after a short delay.
+
+With dynamic client registration enabled, send the algorithm and the client's HTTPS redirect URI in the registration body. The same fields can be passed in the body of `auth.api.adminCreateOAuthClient`.
+
+```json
+{
+  "redirect_uris": ["https://client.example.com/callback"],
+  "id_token_signed_response_alg": "EdDSA"
+}
+```
+
+An unsupported algorithm returns `invalid_client_metadata`. With the JWT plugin disabled, only a client with a client secret can select HS256. Set `id_token_signed_response_alg` to `null` in a client update to return to the primary key. If the selected algorithm or its signer is unavailable, the token endpoint returns `server_error`. The authorization code remains available for retry until it expires.
+
 ## ID token claims
 
 To add claims to the [ID token](https://openid.net/specs/openid-connect-core-1_0.html#IDToken), set `customIdTokenClaims`. It receives the `user`, the granted `scopes`, the client's `metadata`, and the [`grantId`](/docs/plugins/oauth-provider/tokens#per-authorization-grant-id) when the issuance has one. It returns an object of claims to add:

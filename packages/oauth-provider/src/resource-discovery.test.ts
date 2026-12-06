@@ -1597,6 +1597,94 @@ describe("canonical client metadata document registration", () => {
 		).toBeNull();
 	});
 
+	it.each(["sqlite", "postgres"] as const)(
+		"preserves concurrent metadata writes with unchanged timestamps on %s",
+		async (testWith) => {
+			const clientId = "https://client.example.com/compare-metadata.json";
+			const clientDiscoveryId = "test-client-discovery";
+			const opts: OAuthOptions<Scope[]> = {
+				loginPage: "/login",
+				consentPage: "/consent",
+				extensions: [
+					{
+						clientDiscovery: {
+							id: clientDiscoveryId,
+							matches: (candidate) => candidate === clientId,
+							resolve: (_ctx, _id, existing) => existing,
+						},
+					},
+				],
+			};
+			const { auth, signInWithTestUser } = await getTestInstance(
+				{ plugins: [jwt(), oauthProvider(opts)] },
+				{ testWith, transaction: false },
+			);
+			const { headers, user } = await signInWithTestUser();
+			const context = await auth.$context;
+			const endpoint = { context } as GenericEndpointContext;
+			const document = {
+				client_id: clientId,
+				redirect_uris: ["https://client.example.com/callback"],
+				token_endpoint_auth_method: "none" as const,
+			};
+			const { client } = await registerClientMetadataDocument(endpoint, opts, {
+				clientId,
+				clientDiscoveryId,
+				metadata: { ...document, id_token_signed_response_alg: "EdDSA" },
+			});
+			const where = [{ field: "clientId", value: clientId }];
+			await context.adapter.update({
+				model: "oauthClient",
+				where,
+				update: { userId: user.id },
+			});
+			const noIsolation = vi
+				.spyOn(context.adapter, "transaction")
+				.mockImplementation(async (callback) => callback(context.adapter));
+			const increment = context.adapter.incrementOne.bind(context.adapter);
+			const raceGuard = vi.spyOn(context.adapter, "incrementOne");
+			raceGuard.mockImplementationOnce(async (input) => {
+				const current = await context.adapter.findOne<SchemaClient<Scope[]>>({
+					model: "oauthClient",
+					where,
+				});
+				await auth.api.adminUpdateOAuthClient({
+					headers,
+					body: {
+						client_id: clientId,
+						update: {
+							metadata: {
+								operatorNote: "written without advancing updatedAt",
+								operatorTimestamp: "2025-01-02T03:04:05Z",
+							},
+						},
+					},
+				});
+				const written = await context.adapter.findOne<SchemaClient<Scope[]>>({
+					model: "oauthClient",
+					where,
+				});
+				expect(written?.updatedAt).toEqual(current?.updatedAt);
+				return increment(input);
+			});
+
+			const refreshed = await registerClientMetadataDocument(endpoint, opts, {
+				clientId,
+				clientDiscoveryId,
+				existingClient: client,
+				metadata: document,
+			});
+
+			expect(raceGuard).toHaveBeenCalledTimes(3);
+			expect(refreshed.client.metadata).toEqual({
+				operatorNote: "written without advancing updatedAt",
+				operatorTimestamp: "2025-01-02T03:04:05Z",
+				metadata: { documentValidatedAt: expect.any(Number) },
+			});
+			noIsolation.mockRestore();
+		},
+	);
+
 	it("preserves an unrelated unique error thrown by client update", async () => {
 		const instance = await boot();
 		const clientId = "https://client.example.com/update-unique.json";
@@ -1629,7 +1717,7 @@ describe("canonical client metadata document registration", () => {
 			async (callback) => {
 				transactionAttempts += 1;
 				return originalTransaction(async (transactionAdapter) => {
-					vi.spyOn(transactionAdapter, "update").mockRejectedValueOnce(
+					vi.spyOn(transactionAdapter, "incrementOne").mockRejectedValueOnce(
 						uniqueCause,
 					);
 					return callback(transactionAdapter);

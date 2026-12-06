@@ -277,7 +277,7 @@ describe("oauth-provider - beforeTokenIssuance", async () => {
 		expect(server.events).not.toContain("customTokenResponseFields");
 		expect(await countTokenRows(server)).toBe(rowsBefore);
 
-		// The code was consumed before the hook ran, so a refusal is final.
+		// A refusal consumes the code.
 		server.policy.refuse = false;
 		const hookCalls = server.events.length;
 		const retried = await redeem();

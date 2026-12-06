@@ -475,6 +475,16 @@ export interface OAuthClient {
 	 * @see https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata
 	 */
 	application_type?: "web" | "native" | null;
+	/**
+	 * JWS algorithm for the ID tokens and back-channel logout tokens this
+	 * client receives. It must be one of the server's
+	 * `id_token_signing_alg_values_supported`. When omitted, tokens are signed
+	 * with the JWT plugin's primary key, or with `HS256` when the JWT plugin is
+	 * disabled.
+	 *
+	 * @see https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata
+	 */
+	id_token_signed_response_alg?: string;
 	//---- Not Part of RFC7591 Spec ----//
 	disabled?: boolean;
 	skip_consent?: boolean;

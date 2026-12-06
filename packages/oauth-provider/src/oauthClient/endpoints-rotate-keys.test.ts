@@ -420,7 +420,7 @@ describe("client key rotation without single-use assertions", () => {
 
 /** Cases that depend on how the database enforces keys and guarded writes. */
 function storageCases(env: Awaited<ReturnType<typeof setup>>) {
-	const { auth, createClient, rotate, authenticate } = env;
+	const { auth, headers, createClient, rotate, authenticate } = env;
 
 	it("accepts each assertion once", async () => {
 		const signer = await createKey("signer");
@@ -480,6 +480,60 @@ function storageCases(env: Awaited<ReturnType<typeof setup>>) {
 		expect(await authenticate(clientId, newKey)).toBe(401);
 		expect(await authenticate(clientId, oldKey)).toBe(401);
 	});
+
+	it.each(["metadata update", "key rotation"] as const)(
+		"preserves both edits when the %s starts first",
+		async (first) => {
+			const signer = await createKey("old");
+			const next = await createKey("new");
+			const clientId = await createClient([signer]);
+			const { adapter } = await auth.$context;
+			const incrementOne = adapter.incrementOne.bind(adapter);
+			const ready = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const write = vi.spyOn(adapter, "incrementOne");
+			write.mockImplementationOnce(async (input) => {
+				ready.resolve();
+				await resume.promise;
+				return incrementOne(input);
+			});
+			const update = () =>
+				auth.api.adminUpdateOAuthClient({
+					headers,
+					body: {
+						client_id: clientId,
+						update: { metadata: { note: "updated" } },
+					},
+				});
+			const rotateKeys = async () => {
+				const result = await rotate({ clientId, signer, next: [next] });
+				expect(result.status).toBe(200);
+				expect(result.body.jwks).toEqual({ keys: [next.publicJwk] });
+			};
+			const startsWithMetadata = first === "metadata update";
+			const pending = startsWithMetadata ? update() : rotateKeys();
+			try {
+				await Promise.race([ready.promise, pending]);
+				expect(write).toHaveBeenCalledOnce();
+				await (startsWithMetadata ? rotateKeys() : update());
+			} finally {
+				resume.resolve();
+				await pending;
+			}
+
+			expect(write).toHaveBeenCalledTimes(3);
+			await expect(
+				adapter.findOne({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: clientId }],
+				}),
+			).resolves.toMatchObject({
+				metadataRevision: 2,
+				metadata: { note: "updated" },
+				jwks: JSON.stringify({ keys: [next.publicJwk] }),
+			});
+		},
+	);
 }
 
 describe("client key rotation storage (postgres)", async () => {

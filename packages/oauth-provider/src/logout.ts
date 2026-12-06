@@ -10,13 +10,23 @@ import { createHash } from "@better-auth/utils/hash";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import { getJwks } from "better-auth/oauth2";
+import type { JWSAlgorithms, ResolvedSigningKey } from "better-auth/plugins";
 import { resolveSigningKey, signJWT } from "better-auth/plugins";
 import type { Session } from "better-auth/types";
 import { APIError } from "better-call";
 import type { JWTPayload } from "jose";
-import { compactVerify, createLocalJWKSet, decodeJwt } from "jose";
+import {
+	compactVerify,
+	createLocalJWKSet,
+	decodeJwt,
+	decodeProtectedHeader,
+} from "jose";
 import type { OAuthRedirectResult } from "./authorize";
 import { handleRedirect } from "./authorize";
+import {
+	idTokenKeyOverrides,
+	resolveClientIdTokenSigningAlg,
+} from "./id-token-signing";
 import { getAcceptedIssuers, getIssuer } from "./issuer";
 import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
@@ -62,6 +72,8 @@ interface TokenRow {
 interface BackchannelLogoutTarget {
 	client: SchemaClient<Scope[]>;
 	sub: string;
+	/** The client's ID token algorithm; `undefined` signs with the primary key. */
+	signingAlgorithm: JWSAlgorithms | undefined;
 }
 
 /**
@@ -89,10 +101,10 @@ export interface SessionLogoutPlan {
 /**
  * Signs a Back-Channel Logout Token per OIDC Back-Channel Logout 1.0 §2.4.
  *
- * The token reuses the ID Token signing key so any RP that validates ID Tokens
- * from this OP can validate Logout Tokens without extra configuration. The
- * caller resolves that key once and passes it in so a fan-out to many RPs does
- * not re-read it per target.
+ * The token is signed like the client's ID Tokens, with its registered
+ * `id_token_signed_response_alg` or the primary key, so any RP that validates
+ * ID Tokens from this OP can validate Logout Tokens without extra
+ * configuration. The caller resolves each algorithm's key once per fan-out.
  *
  * §2.4 mandates `iss`, `aud`, `iat`, `exp`, `jti`, `events`, and at least one
  * of `sub` / `sid` (we send both). A `nonce` claim MUST NOT be present, and
@@ -101,7 +113,8 @@ export interface SessionLogoutPlan {
 async function signLogoutToken(
 	ctx: GenericEndpointContext,
 	options: Parameters<typeof signJWT>[1]["options"],
-	resolvedKey: Awaited<ReturnType<typeof resolveSigningKey>>,
+	resolvedKey: ResolvedSigningKey | null,
+	signingAlgorithm: JWSAlgorithms | undefined,
 	claims: {
 		iss: string;
 		aud: string;
@@ -112,7 +125,7 @@ async function signLogoutToken(
 		jti: string;
 	},
 ): Promise<string> {
-	return signJWT(ctx, {
+	const token = await signJWT(ctx, {
 		options,
 		payload: {
 			...claims,
@@ -122,7 +135,15 @@ async function signLogoutToken(
 		},
 		header: { typ: LOGOUT_TOKEN_JWT_TYP },
 		resolvedKey: resolvedKey ?? undefined,
+		signingAlgorithm,
 	});
+	if (
+		signingAlgorithm &&
+		decodeProtectedHeader(token).alg !== signingAlgorithm
+	) {
+		throw new Error(`Logout Token signer did not use "${signingAlgorithm}"`);
+	}
+	return token;
 }
 
 /**
@@ -205,6 +226,10 @@ async function prepareSessionLogoutPlan(
 		const eligibleClients = opts.disableJwtPlugin
 			? []
 			: clients.filter((c) => Boolean(c.backchannelLogoutUri) && !c.disabled);
+		const jwtPluginOptions =
+			eligibleClients.length > 0
+				? getJwtPlugin(ctx.context).options
+				: undefined;
 
 		const backchannelTargets = (
 			await Promise.all(
@@ -213,11 +238,16 @@ async function prepareSessionLogoutPlan(
 						return {
 							client,
 							sub: await resolveSubjectIdentifier(userId, client, opts),
+							signingAlgorithm: resolveClientIdTokenSigningAlg(
+								ctx,
+								jwtPluginOptions,
+								client,
+							),
 						} satisfies BackchannelLogoutTarget;
-					} catch (error) {
+					} catch {
 						logger.warn(
-							`back-channel logout: unable to resolve subject for client ${client.clientId}`,
-							error,
+							"back-channel logout: unable to prepare a logout token",
+							{ clientId: client.clientId },
 						);
 						return null;
 					}
@@ -346,15 +376,40 @@ async function deliverBackchannelLogoutTokens(
 	const jwtPluginOptions = getJwtPlugin(ctx.context)?.options;
 	const iat = Math.floor(Date.now() / 1000);
 	const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
-	// Resolve the signing key once and reuse it for every RP target. A custom
-	// remote signer (`jwt.sign`) owns its own key material, so skip resolution.
-	const resolvedKey = jwtPluginOptions?.jwt?.sign
-		? null
-		: await resolveSigningKey(ctx, jwtPluginOptions);
+	// Resolve each algorithm's signing key once and reuse it for every RP
+	// target that registered it. A custom remote signer (`jwt.sign`) owns its
+	// own key material, so skip resolution.
+	const keysByAlgorithm = new Map<
+		JWSAlgorithms | undefined,
+		Promise<ResolvedSigningKey | null>
+	>();
+	const resolveKey = (signingAlgorithm: JWSAlgorithms | undefined) => {
+		if (jwtPluginOptions?.jwt?.sign) return Promise.resolve(null);
+		let key = keysByAlgorithm.get(signingAlgorithm);
+		if (!key) {
+			key = resolveSigningKey(
+				ctx,
+				jwtPluginOptions,
+				signingAlgorithm
+					? idTokenKeyOverrides(jwtPluginOptions, signingAlgorithm)
+					: undefined,
+			);
+			keysByAlgorithm.set(signingAlgorithm, key);
+		}
+		return key;
+	};
 
 	await Promise.allSettled(
-		plan.backchannelTargets.map(async ({ client, sub }) => {
+		plan.backchannelTargets.map(async ({ client, sub, signingAlgorithm }) => {
 			try {
+				const key = await resolveKey(signingAlgorithm);
+				if (signingAlgorithm && !key && !jwtPluginOptions?.jwt?.sign) {
+					logger.warn("back-channel logout signing key is unavailable", {
+						clientId: client.clientId,
+						signingAlgorithm,
+					});
+					return;
+				}
 				// One deadline covers the target check and the POST, so a slow name
 				// server cannot extend the per-RP ceiling.
 				const signal = AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS);
@@ -378,7 +433,8 @@ async function deliverBackchannelLogoutTokens(
 				const token = await signLogoutToken(
 					ctx,
 					jwtPluginOptions,
-					resolvedKey,
+					key,
+					signingAlgorithm,
 					{
 						iss: plan.issuer,
 						aud: client.clientId,
@@ -407,11 +463,11 @@ async function deliverBackchannelLogoutTokens(
 						`back-channel logout to client ${client.clientId} returned ${response.status}`,
 					);
 				}
-			} catch (error) {
-				logger.warn(
-					`back-channel logout to client ${client.clientId} failed`,
-					error,
-				);
+			} catch {
+				logger.warn("back-channel logout delivery failed", {
+					clientId: client.clientId,
+					signingAlgorithm,
+				});
 			}
 		}),
 	);

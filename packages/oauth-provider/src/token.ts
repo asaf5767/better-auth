@@ -46,6 +46,12 @@ import {
 	getSupportedGrantTypes,
 	runBeforeTokenIssuance,
 } from "./extensions";
+import type { PinnedIdTokenSigner } from "./id-token-signing";
+import {
+	getKeyPairConfig,
+	idTokenSigningFailed,
+	preparePinnedIdTokenSigner,
+} from "./id-token-signing";
 import { getIssuer } from "./issuer";
 import { isUserDelegatedScope } from "./oauthClient/client-credentials";
 import {
@@ -377,6 +383,7 @@ async function createJwtAccessToken(
 				sub: client.clientId,
 				...(overrides?.act ? { act: overrides.act } : {}),
 			};
+	const signingAlgorithm = overrides?.signingAlgorithm ?? undefined;
 
 	// Sign token — pass per-resource signing config if set; otherwise fall
 	// back to the JWT plugin's default.
@@ -384,7 +391,7 @@ async function createJwtAccessToken(
 		options: jwtPluginOptions,
 		header: { typ: JWT_ACCESS_TOKEN_TYPE },
 		signingKeyId: overrides?.signingKeyId ?? undefined,
-		signingAlgorithm: overrides?.signingAlgorithm ?? undefined,
+		signingAlgorithm,
 		payload: {
 			...(overrides?.accessTokenClaims ?? {}),
 			...subject,
@@ -412,26 +419,32 @@ async function createJwtAccessToken(
 			// RFC 7800 sender-constraint, stamped last so the AS owns it.
 			...(overrides?.confirmation ? { cnf: overrides.confirmation } : {}),
 		},
+	}).catch(() => {
+		ctx.context.logger.error("Access token signing failed", {
+			clientId: client.clientId,
+			signingAlgorithm:
+				signingAlgorithm ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg,
+		});
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error: "server_error",
+			error_description: "The provider could not sign the access token",
+		});
 	});
 }
 
 const warnedUnlistedTokenHashAlgorithms = new Set<string>();
 
 /**
- * Computes an ID Token hash claim (`at_hash`, `c_hash`) for the key that signs
- * the ID Token, per OpenID Connect Token Hash Algorithms 1.0.
+ * Selects the digest for an ID Token hash claim based on the signing key.
  *
  * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html
  */
-async function computeOidcHash(
+function getOidcHashDigest(
 	ctx: GenericEndpointContext,
-	token: string,
 	signer: TokenHashSigner,
-): Promise<string> {
+): TokenHashDigest {
 	const digest = resolveTokenHashDigest(signer);
-	if (digest) {
-		return computeTokenHash(token, digest);
-	}
+	if (digest) return digest;
 	if (signer.alg === "EdDSA" || signer.alg === "none") {
 		throw new APIError("INTERNAL_SERVER_ERROR", {
 			error_description:
@@ -454,24 +467,28 @@ async function computeOidcHash(
 			`ID tokens signed with "${signer.alg}" use ${fallback.name} for at_hash because OpenID Connect Token Hash Algorithms 1.0 defines no hash for that algorithm. Relying parties may compute a different value.`,
 		);
 	}
-	return computeTokenHash(token, fallback);
+	return fallback;
 }
 
 /**
  * The EdDSA curve of the key that signs ID tokens: read from the resolved key,
- * whose WebCrypto algorithm is named after its curve, or from `keyPairConfig`
- * when a custom `jwt.sign` callback signs.
+ * whose WebCrypto algorithm is named after its curve, or from the key pair
+ * configuration for `signingAlg` when a custom `jwt.sign` callback signs.
  */
 function getSigningKeyCurve(
 	resolvedKey: ResolvedSigningKey | null | undefined,
 	jwtPluginOptions: JwtOptions | undefined,
+	signingAlg: string,
+	pinned: boolean,
 ): string | undefined {
 	if (resolvedKey) {
 		return resolvedKey.privateKey instanceof Uint8Array
 			? undefined
 			: resolvedKey.privateKey.algorithm.name;
 	}
-	const keyPairConfig = jwtPluginOptions?.jwks?.keyPairConfig;
+	const keyPairConfig = pinned
+		? getKeyPairConfig(jwtPluginOptions, signingAlg)
+		: jwtPluginOptions?.jwks?.keyPairConfig;
 	if (keyPairConfig?.alg !== "EdDSA") {
 		return undefined;
 	}
@@ -495,43 +512,67 @@ async function createIdToken(
 	extraClaims?: Record<string, unknown>,
 	authenticationContext?: OAuthAuthenticationContext,
 	grantId?: string,
+	pinnedSigner?: PinnedIdTokenSigner,
 ) {
 	const iat = Math.floor(Date.now() / 1000);
 	const exp = iat + (opts.idTokenExpiresIn ?? 36000);
-	const resolvedSub = await resolveSubjectIdentifier(user.id, client, opts);
 	const authTimeSec =
 		authTime != null ? Math.floor(authTime.getTime() / 1000) : undefined;
-
-	const customClaims = stripReservedIdTokenClaims(
-		opts.customIdTokenClaims
-			? await opts.customIdTokenClaims({
-					user,
-					scopes,
-					metadata: parseClientMetadata(client.metadata),
-					grantId,
-				})
-			: undefined,
-	);
-
 	const jwtPluginOptions = opts.disableJwtPlugin
 		? undefined
 		: getJwtPlugin(ctx.context).options;
-
-	// Resolve the signing key once: used for both at_hash and signing
-	const resolvedKey =
-		!opts.disableJwtPlugin && !jwtPluginOptions?.jwt?.sign
-			? await resolveSigningKey(ctx, jwtPluginOptions)
-			: undefined;
-
-	// For custom signer, alg is guaranteed set by JWT plugin init validation
-	const signingAlg = opts.disableJwtPlugin
+	const asymmetricPin =
+		pinnedSigner?.algorithm !== "HS256" ? pinnedSigner : undefined;
+	const signingAlgorithm = asymmetricPin?.algorithm;
+	let signingAlg: string = opts.disableJwtPlugin
 		? "HS256"
-		: (resolvedKey?.alg ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
+		: (signingAlgorithm ??
+			jwtPluginOptions?.jwks?.keyPairConfig?.alg ??
+			"EdDSA");
+	const signingFailed = (): never => {
+		ctx.context.logger.error("ID token signing failed", {
+			clientId: client.clientId,
+			signingAlgorithm: signingAlg,
+		});
+		throw idTokenSigningFailed();
+	};
+
+	let resolvedSub: string;
+	let customClaims: ReturnType<typeof stripReservedIdTokenClaims>;
+	let resolvedKey: ResolvedSigningKey | null | undefined;
+	try {
+		resolvedSub = await resolveSubjectIdentifier(user.id, client, opts);
+		customClaims = stripReservedIdTokenClaims(
+			await opts.customIdTokenClaims?.({
+				user,
+				scopes,
+				metadata: parseClientMetadata(client.metadata),
+				grantId,
+			}),
+		);
+		resolvedKey =
+			asymmetricPin?.key ??
+			(!opts.disableJwtPlugin && !jwtPluginOptions?.jwt?.sign
+				? await resolveSigningKey(ctx, jwtPluginOptions)
+				: undefined);
+		signingAlg = resolvedKey?.alg ?? signingAlg;
+	} catch {
+		return signingFailed();
+	}
+
 	const atHash = accessToken
-		? await computeOidcHash(ctx, accessToken, {
-				alg: signingAlg,
-				curve: getSigningKeyCurve(resolvedKey, jwtPluginOptions),
-			})
+		? await computeTokenHash(
+				accessToken,
+				getOidcHashDigest(ctx, {
+					alg: signingAlg,
+					curve: getSigningKeyCurve(
+						resolvedKey,
+						jwtPluginOptions,
+						signingAlg,
+						!!asymmetricPin,
+					),
+				}),
+			).catch(signingFailed)
 		: undefined;
 
 	const emitSid = Boolean(
@@ -563,42 +604,63 @@ async function createIdToken(
 	const additiveClaims = stripReservedIdTokenClaims(extraClaims);
 	Object.assign(payload, pickClaims(additiveClaims, payload));
 
-	// Public clients without a client secret cannot receive an idToken as it can't be verified
-	// Confidential clients would still receive an idToken signed by the clientSecret
-	if (opts.disableJwtPlugin && !client.clientSecret) {
-		return undefined;
-	}
-
-	const idToken = opts.disableJwtPlugin
-		? await new SignJWT(payload)
-				.setProtectedHeader({ alg: "HS256" })
-				.sign(
-					new TextEncoder().encode(
-						await decryptStoredClientSecret(
+	let idToken: string;
+	try {
+		if (opts.disableJwtPlugin) {
+			const secret =
+				pinnedSigner?.algorithm === "HS256"
+					? pinnedSigner.secret
+					: await decryptStoredClientSecret(
 							ctx,
 							opts.storeClientSecret,
 							client.clientSecret!,
-						),
-					),
-				)
-		: await signJWT(ctx, {
+						);
+			idToken = await new SignJWT(payload)
+				.setProtectedHeader({ alg: "HS256" })
+				.sign(new TextEncoder().encode(secret));
+		} else {
+			idToken = await signJWT(ctx, {
 				options: jwtPluginOptions,
 				payload,
 				resolvedKey: resolvedKey ?? undefined,
+				signingAlgorithm,
 			});
+		}
+	} catch {
+		return signingFailed();
+	}
 
-	// When using a custom jwt.sign callback, validate that the actual
-	// signing algorithm matches what was used for at_hash (OIDC Core §3.1.3.6)
-	if (idToken && atHash && jwtPluginOptions?.jwt?.sign) {
-		const header = decodeProtectedHeader(idToken);
-		if (header.alg !== signingAlg) {
-			throw new APIError("INTERNAL_SERVER_ERROR", {
-				error_description:
-					`ID token signed with "${header.alg}" but at_hash was computed ` +
-					`for "${signingAlg}". Ensure jwt.sign uses the algorithm ` +
-					`declared in keyPairConfig.alg.`,
-				error: "server_error",
+	// A custom jwt.sign callback must sign with the algorithm at_hash was
+	// computed for (OIDC Core §3.1.3.6) and the client registered.
+	if (jwtPluginOptions?.jwt?.sign) {
+		if (typeof idToken !== "string" || idToken.length === 0) {
+			ctx.context.logger.error("The custom JWT signer returned no ID token", {
+				clientId: client.clientId,
+				signingAlgorithm: signingAlg,
 			});
+			throw idTokenSigningFailed();
+		}
+		let alg: string | undefined;
+		try {
+			({ alg } = decodeProtectedHeader(idToken));
+		} catch {
+			return signingFailed();
+		}
+		if (alg !== signingAlg) {
+			// Only log recognized algorithms from the signer-controlled header.
+			const receivedAlg =
+				typeof alg === "string" &&
+				(alg === "EdDSA" ||
+					alg === "none" ||
+					resolveTokenHashDigest({ alg }) ||
+					getKeyPairConfig(jwtPluginOptions, alg))
+					? alg
+					: "unrecognized";
+			ctx.context.logger.error(
+				"ID token signing algorithm mismatch. Ensure jwt.sign honors its signingAlgorithm argument and otherwise uses keyPairConfig.alg.",
+				{ clientId: client.clientId, expectedAlg: signingAlg, receivedAlg },
+			);
+			throw idTokenSigningFailed();
 		}
 	}
 
@@ -621,6 +683,12 @@ async function encodeRefreshToken(
 	);
 }
 
+function generateOpaqueAccessToken(opts: OAuthOptions<Scope[]>) {
+	return opts.generateOpaqueAccessToken
+		? opts.generateOpaqueAccessToken()
+		: generateRandomString(32, "A-Z", "a-z");
+}
+
 async function createOpaqueAccessToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -638,13 +706,13 @@ async function createOpaqueAccessToken(
 		act?: OAuthActorClaim;
 		grantId?: string;
 		accessTokenClaims?: Record<string, unknown>;
+		preparedToken?: string;
 	} = {},
 ) {
 	const { confirmation, requestedUserInfoClaims, act, grantId } = issuance;
 	const { iat, exp } = payload;
-	const token = opts.generateOpaqueAccessToken
-		? await opts.generateOpaqueAccessToken()
-		: generateRandomString(32, "A-Z", "a-z");
+	const token =
+		issuance.preparedToken ?? (await generateOpaqueAccessToken(opts));
 	const storedToken = await storeToken(opts.storeTokens, token, "access_token");
 	let accessTokenId: string;
 	try {
@@ -1320,6 +1388,7 @@ type CreateUserTokensParams = OAuthTokenIssueParams & {
 	authorizationCodeId?: string;
 	/** Epoch milliseconds, taken before the grant's code or token was consumed. */
 	issuanceStartedAt?: number;
+	consumeGrant?: () => Promise<void>;
 };
 
 interface ResourceGrantIssuance {
@@ -2025,7 +2094,6 @@ async function createUserTokens(
 		verificationValue,
 	} = params;
 	const authenticationContext = { acr, amr };
-	const issuanceStartedAt = params.issuanceStartedAt ?? Date.now();
 	// A delegated issuance gets no refresh token (see `isRefreshToken`), so it
 	// cannot rotate one either: the parent would stay usable.
 	if (params.act && existingRefreshToken) {
@@ -2169,6 +2237,9 @@ async function createUserTokens(
 				: undefined);
 	const isIdToken =
 		params.idToken !== false && user && effectiveScopes.includes("openid");
+	const pinnedIdTokenSigner = isIdToken
+		? await preparePinnedIdTokenSigner(ctx, opts, client)
+		: undefined;
 	const metadata = parseClientMetadata(client.metadata);
 	const refreshResources = grantIssuance.refreshResources;
 	// A confirmation supplied by the caller (an extension client-authentication
@@ -2220,7 +2291,14 @@ async function createUserTokens(
 			grantRequest: params.grantRequest,
 		}),
 	});
-	await runBeforeTokenIssuance(opts, createIssuanceInput);
+	await runBeforeTokenIssuance(opts, createIssuanceInput).catch(
+		async (error: unknown) => {
+			// An authorization-code policy refusal is final. A signing failure
+			// later in issuance leaves the code redeemable.
+			await params.consumeGrant?.();
+			throw error;
+		},
+	);
 	// A grant with a one-time credential consumes it only now, so a refusal
 	// above leaves it redeemable.
 	await params.consumeCredential?.();
@@ -2262,6 +2340,82 @@ async function createUserTokens(
 			})
 		: undefined;
 
+	// Enriched (non-AS-owned) access-token claims, resolved once for the JWT
+	// mint. Opaque tokens store only the per-issuance claims and re-derive the
+	// rest at introspection through this same resolver, so the formats cannot
+	// drift.
+	const accessTokenClaims = isJwtAccessToken
+		? await resolveAccessTokenClaims({
+				ctx,
+				opts,
+				user,
+				client,
+				scopes: effectiveScopes,
+				grantType,
+				sessionId,
+				resources: params.resources,
+				referenceId,
+				metadata,
+				perRequestClaims,
+				resourcePolicyClaims: grantIssuance.resourceCustomClaims,
+				grantId,
+			})
+		: undefined;
+
+	const preparedJwtAccessToken = isJwtAccessToken
+		? await createJwtAccessToken(
+				ctx,
+				opts,
+				user,
+				client,
+				audienceClaim,
+				effectiveScopes,
+				{
+					iat,
+					exp,
+					sid: sessionId,
+					referenceId,
+					signingAlgorithm: grantIssuance.signingAlgorithm,
+					signingKeyId: grantIssuance.signingKeyId,
+					accessTokenClaims,
+					confirmation,
+					act: params.act,
+					// Only read back by the JWT revocation check.
+					grantId: opts.revocableJwtAccessTokens ? grantId : undefined,
+				},
+			)
+		: undefined;
+
+	// Sign with the exact access token before claiming the code or saving tokens.
+	const canIssueIdToken =
+		isIdToken && (!opts.disableJwtPlugin || !!client.clientSecret);
+	const preparedOpaqueToken =
+		canIssueIdToken && !isJwtAccessToken
+			? await generateOpaqueAccessToken(opts)
+			: undefined;
+	const idToken = canIssueIdToken
+		? await createIdToken(
+				ctx,
+				opts,
+				user,
+				client,
+				effectiveScopes,
+				nonce,
+				sessionId,
+				authTime,
+				isJwtAccessToken
+					? preparedJwtAccessToken!
+					: (opts.prefix?.opaqueAccessToken ?? "") + preparedOpaqueToken!,
+				additionalIdTokenClaims,
+				authenticationContext,
+				grantId,
+				pinnedIdTokenSigner,
+			)
+		: undefined;
+
+	const issuanceStartedAt = params.issuanceStartedAt ?? Date.now();
+	await params.consumeGrant?.();
+
 	// Refresh token may need to be created beforehand for id field
 	const earlyRefreshToken =
 		isRefreshToken && user && !isJwtAccessToken
@@ -2287,28 +2441,6 @@ async function createUserTokens(
 					grantId,
 				)
 			: undefined;
-
-	// Enriched (non-AS-owned) access-token claims, resolved once for the JWT
-	// mint. Opaque tokens store only the per-issuance claims and re-derive the
-	// rest at introspection through this same resolver, so the formats cannot
-	// drift.
-	const accessTokenClaims = isJwtAccessToken
-		? await resolveAccessTokenClaims({
-				ctx,
-				opts,
-				user,
-				client,
-				scopes: effectiveScopes,
-				grantType,
-				sessionId,
-				resources: params.resources,
-				referenceId,
-				metadata,
-				perRequestClaims,
-				resourcePolicyClaims: grantIssuance.resourceCustomClaims,
-				grantId,
-			})
-		: undefined;
 
 	const refreshTokenPromise = earlyRefreshToken
 		? Promise.resolve(earlyRefreshToken)
@@ -2339,28 +2471,8 @@ async function createUserTokens(
 	try {
 		// Create access token and refresh token in parallel
 		const [accessToken, refreshToken] = await Promise.all([
-			isJwtAccessToken
-				? createJwtAccessToken(
-						ctx,
-						opts,
-						user,
-						client,
-						audienceClaim,
-						effectiveScopes,
-						{
-							iat,
-							exp,
-							sid: sessionId,
-							referenceId,
-							signingAlgorithm: grantIssuance.signingAlgorithm,
-							signingKeyId: grantIssuance.signingKeyId,
-							accessTokenClaims,
-							confirmation,
-							act: params.act,
-							// Only read back by the JWT revocation check.
-							grantId: opts.revocableJwtAccessTokens ? grantId : undefined,
-						},
-					).then((token) => ({ token, id: undefined }))
+			preparedJwtAccessToken !== undefined
+				? { token: preparedJwtAccessToken, id: undefined }
 				: createOpaqueAccessToken(
 						ctx,
 						opts,
@@ -2377,6 +2489,7 @@ async function createUserTokens(
 						params.authorizationCodeId,
 						earlyRefreshToken?.id,
 						{
+							preparedToken: preparedOpaqueToken,
 							confirmation,
 							requestedUserInfoClaims,
 							act: params.act,
@@ -2439,24 +2552,6 @@ async function createUserTokens(
 			}
 			throw grantRevokedDuringIssuance();
 		}
-
-		// ID token created after access token so at_hash can be computed
-		const idToken = isIdToken
-			? await createIdToken(
-					ctx,
-					opts,
-					user,
-					client,
-					effectiveScopes,
-					nonce,
-					sessionId,
-					authTime,
-					accessToken.token,
-					additionalIdTokenClaims,
-					authenticationContext,
-					grantId,
-				)
-			: undefined;
 
 		const responseBody: OAuthTokenResponse = {
 			...extensionFields,
@@ -2893,36 +2988,37 @@ async function handleAuthorizationCodeGrant(
 		verificationValue,
 	});
 
-	// Atomic single-use redemption per RFC 6749 §4.1.2, claimed only after the
-	// request passed every check above. Concurrent racers receive `null` and
-	// are rejected as a replay with `invalid_grant` (RFC 6749 §5.2). Lookup
-	// and consume each take the newest row for the identifier, so issue only
-	// when they are the same row.
-	// The reuse record must exist before the code is consumed, or a concurrent
-	// duplicate that loses the consume race could find neither and skip
-	// revocation.
-	await recordConsumedAuthorizationCode(
-		ctx,
-		opts,
-		authorizationCodeId,
-		verificationValue.query,
-	);
-	const issuanceStartedAt = Date.now();
-	const consumed =
-		await ctx.context.internalAdapter.consumeVerificationValue(
-			authorizationCodeId,
-		);
-	if (!consumed || consumed.id !== verificationId) {
-		// This request already passed the client and PKCE checks against this
-		// code, so it is a reuse by the issuing client.
-		return rejectAuthorizationCode(
+	const consumeGrant = async () => {
+		// Atomic single-use redemption per RFC 6749 §4.1.2, claimed only after the
+		// request passed every check above. Concurrent racers receive `null` and
+		// are rejected as a replay with `invalid_grant` (RFC 6749 §5.2). Lookup
+		// and consume each take the newest row for the identifier, so issue only
+		// when they are the same row.
+		// The reuse record must exist before the code is consumed, or a concurrent
+		// duplicate that loses the consume race could find neither and skip
+		// revocation.
+		await recordConsumedAuthorizationCode(
 			ctx,
 			opts,
 			authorizationCodeId,
-			client_id,
-			true,
+			verificationValue.query,
 		);
-	}
+		const consumed =
+			await ctx.context.internalAdapter.consumeVerificationValue(
+				authorizationCodeId,
+			);
+		if (!consumed || consumed.id !== verificationId) {
+			// This request already passed the client and PKCE checks against this
+			// code, so it is a reuse by the issuing client.
+			return rejectAuthorizationCode(
+				ctx,
+				opts,
+				authorizationCodeId,
+				client_id,
+				true,
+			);
+		}
+	};
 
 	return createUserTokens(ctx, opts, {
 		client,
@@ -2937,7 +3033,7 @@ async function handleAuthorizationCodeGrant(
 		amr: verificationValue.amr,
 		verificationValue,
 		authorizationCodeId,
-		issuanceStartedAt,
+		consumeGrant,
 		requestedUserInfoClaims,
 		resources: effectiveResources,
 		originalResources: authorizedResources,

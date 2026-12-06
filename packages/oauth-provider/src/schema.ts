@@ -1,4 +1,7 @@
-import type { BetterAuthPluginDBSchema } from "@better-auth/core/db";
+import type {
+	BetterAuthPluginDBSchema,
+	DBFieldAttribute,
+} from "@better-auth/core/db";
 
 export const schema = {
 	oauthClient: {
@@ -179,6 +182,12 @@ export const schema = {
 			metadata: {
 				type: "json",
 				required: false,
+			},
+			metadataRevision: {
+				type: "number",
+				required: false,
+				defaultValue: 0,
+				databaseDefault: true,
 			},
 		},
 	},
@@ -619,3 +628,20 @@ export const schema = {
 		},
 	},
 } satisfies BetterAuthPluginDBSchema;
+
+export function createOAuthProviderSchema() {
+	const instance = structuredClone(schema);
+	const metadata: DBFieldAttribute = instance.oauthClient.fields.metadata;
+	metadata.transform = {
+		output(value) {
+			// Keep date-shaped strings in opaque metadata as strings.
+			if (typeof value !== "string") return value;
+			try {
+				return JSON.parse(value);
+			} catch {
+				return value;
+			}
+		},
+	};
+	return instance;
+}

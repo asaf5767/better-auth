@@ -3409,6 +3409,8 @@ export interface SchemaClient<
 	createdAt?: Date;
 	/** Last updated time */
 	updatedAt?: Date;
+	/** @internal Revision of the stored client row. */
+	metadataRevision?: number | null;
 	/**
 	 * When the client secret expires (`client_secret_expires_at`).
 	 *

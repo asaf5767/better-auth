@@ -899,13 +899,16 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 			enableEndSession: true,
 			clientCredentialsScopes: ["service:read"],
 		});
-		// Without extension fields, a refresh leaves metadata as the admin set it.
+		// The refresh adds validation time and preserves the admin's metadata.
 		const refreshedMetadata: unknown = afterRefresh?.metadata;
 		expect(
 			typeof refreshedMetadata === "string"
 				? JSON.parse(refreshedMetadata)
 				: refreshedMetadata,
-		).toEqual({ note: "admin" });
+		).toEqual({
+			note: "admin",
+			metadata: { documentValidatedAt: expect.any(Number) },
+		});
 		expect(onClientRefreshed).toHaveBeenCalledWith(
 			expect.objectContaining({
 				client: expect.objectContaining({
@@ -968,11 +971,14 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/pull/11830
 	 */
-	it("keeps admin changes made while the refresh fetch is in flight", async () => {
+	it("keeps operator writes during fetch and between the refresh read and write", async () => {
 		const inFlightUrl =
 			"https://mcp-client-refresh-race.example.com/client-metadata.json";
 		const document = { ...metadataDocument, client_id: inFlightUrl };
-		stubMetadataFetch(inFlightUrl, document);
+		stubMetadataFetch(inFlightUrl, {
+			...document,
+			id_token_signed_response_alg: "EdDSA",
+		});
 		const { headers } = await signInWithTestUser();
 		const authorize = () =>
 			customFetchImpl(
@@ -984,7 +990,42 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 		// The refresh reads the client before fetching. An administrator writes
 		// during the fetch, and the refresh must not restore what it read.
 		const ctx = await authorizationServer.$context;
+		const existing = await ctx.adapter.findOne<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: inFlightUrl }],
+		});
+		expect(existing?.metadata).toBeTruthy();
 		const originalFetch = globalThis.fetch.bind(globalThis);
+		const originalIncrement = ctx.adapter.incrementOne.bind(ctx.adapter);
+		const noIsolation = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (callback) => callback(ctx.adapter));
+		let raced = false;
+		const write = vi
+			.spyOn(ctx.adapter, "incrementOne")
+			.mockImplementation(async (args) => {
+				if (!raced && args.model === "oauthClient") {
+					raced = true;
+					const current = await ctx.adapter.findOne<SchemaClient<Scope[]>>({
+						model: "oauthClient",
+						where: [{ field: "clientId", value: inFlightUrl }],
+					});
+					await originalIncrement({
+						model: "oauthClient",
+						where: [{ field: "clientId", value: inFlightUrl }],
+						increment: { metadataRevision: 1 },
+						set: {
+							metadata: {
+								...(typeof current!.metadata === "string"
+									? JSON.parse(current!.metadata)
+									: current!.metadata),
+								operatorNote: "written before conditional update",
+							},
+						},
+					});
+				}
+				return originalIncrement(args);
+			});
 		vi.unstubAllGlobals();
 		vi.stubGlobal(
 			"fetch",
@@ -996,14 +1037,21 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 							? input.href
 							: input.url;
 				if (requested !== inFlightUrl) return originalFetch(input, init);
-				await ctx.adapter.update({
+				await originalIncrement({
 					model: "oauthClient",
 					where: [{ field: "clientId", value: inFlightUrl }],
-					update: {
+					increment: { metadataRevision: 1 },
+					set: {
 						disabled: true,
 						skipConsent: true,
 						enableEndSession: true,
 						clientCredentialsScopes: ["service:read"],
+						metadata: {
+							...(typeof existing?.metadata === "string"
+								? JSON.parse(existing.metadata)
+								: existing?.metadata),
+							operatorNote: "written during fetch",
+						},
 					},
 				});
 				return new Response(JSON.stringify(document), {
@@ -1012,7 +1060,13 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 				});
 			}),
 		);
-		await authorize();
+		try {
+			await authorize();
+		} finally {
+			write.mockRestore();
+			noIsolation.mockRestore();
+		}
+		expect(raced).toBe(true);
 
 		const afterRefresh = await ctx.adapter.findOne<SchemaClient<Scope[]>>({
 			model: "oauthClient",
@@ -1023,6 +1077,13 @@ describe("CIMD - refresh preserves admin-set flags", async () => {
 			skipConsent: true,
 			enableEndSession: true,
 			clientCredentialsScopes: ["service:read"],
+		});
+		const metadata = afterRefresh?.metadata;
+		expect(
+			typeof metadata === "string" ? JSON.parse(metadata) : metadata,
+		).toEqual({
+			operatorNote: "written before conditional update",
+			metadata: { documentValidatedAt: expect.any(Number) },
 		});
 	});
 });
@@ -1254,7 +1315,10 @@ describe("CIMD - extension client metadata", async () => {
 			unknown_field: "ignored",
 		});
 		expect(await authorize()).toContain("/consent");
-		expect(await storedMetadata()).toEqual({ example_mode: "ok" });
+		expect(await storedMetadata()).toEqual({
+			example_mode: "ok",
+			metadata: { documentValidatedAt: expect.any(Number) },
+		});
 
 		// An admin-set key survives a refresh; the document owns example_mode.
 		const ctx = await authorizationServer.$context;
@@ -1268,7 +1332,10 @@ describe("CIMD - extension client metadata", async () => {
 		vi.unstubAllGlobals();
 		stubMetadataFetch(clientMetadataUrl, metadataDocument);
 		expect(await authorize()).toContain("/consent");
-		expect(await storedMetadata()).toEqual({ note: "admin" });
+		expect(await storedMetadata()).toEqual({
+			note: "admin",
+			metadata: { documentValidatedAt: expect.any(Number) },
+		});
 	});
 
 	it("keeps an admin change made while the refresh fetch is in flight", async () => {
@@ -1310,7 +1377,10 @@ describe("CIMD - extension client metadata", async () => {
 			}),
 		);
 		expect(await authorize()).toContain("/consent");
-		expect(await storedMetadata()).toEqual({ note: "during fetch" });
+		expect(await storedMetadata()).toEqual({
+			note: "during fetch",
+			metadata: { documentValidatedAt: expect.any(Number) },
+		});
 	});
 
 	it("accepts a refresh that only the current row makes valid", async () => {
@@ -1362,6 +1432,7 @@ describe("CIMD - extension client metadata", async () => {
 		expect(await storedMetadata()).toEqual({
 			example_mode: "alt",
 			allowed_modes: ["ok", "alt"],
+			metadata: { documentValidatedAt: expect.any(Number) },
 		});
 	});
 
@@ -1600,19 +1671,32 @@ describe("CIMD - RP-initiated logout for metadata document clients", async () =>
 		};
 		const {
 			enableEndSession: _before,
+			metadata: _registeredMetadata,
+			metadataRevision: revisionBefore,
 			updatedAt: _updatedAt,
 			...registered
 		} = await readClient();
 		expect(registered.applicationType).toBeFalsy();
 
+		let revision = revisionBefore ?? 0;
 		for (const enable_end_session of [true, false]) {
 			await authorizationServer.api.adminUpdateOAuthClient({
 				headers,
 				body: { client_id: clientId, update: { enable_end_session } },
 			});
-			const { enableEndSession, updatedAt: _, ...rest } = await readClient();
+			const {
+				enableEndSession,
+				metadataRevision,
+				updatedAt: _,
+				...rest
+			} = await readClient();
 			expect(enableEndSession).toBe(enable_end_session);
-			expect(rest).toEqual(registered);
+			expect(metadataRevision).toBeGreaterThan(revision);
+			revision = metadataRevision!;
+			expect(rest).toEqual({
+				...registered,
+				metadata: { metadata: { documentValidatedAt: expect.any(Number) } },
+			});
 		}
 	});
 

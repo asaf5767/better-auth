@@ -28,6 +28,7 @@ import {
 	validateAdvertisedAuthMethodsShape,
 	validateOAuthProviderExtensions,
 } from "./extensions";
+import { refreshIdTokenSigningAlgorithms } from "./id-token-signing";
 import { introspectEndpoint } from "./introspect";
 import type { SessionLogoutPlan } from "./logout";
 import {
@@ -40,7 +41,7 @@ import {
 import {
 	metadataResponse,
 	oauthAuthorizationServerMetadata,
-	oidcServerMetadata,
+	resolveOidcServerMetadata,
 } from "./metadata";
 import { createOAuthEndpoint } from "./oauth-endpoint";
 import * as oauthClientEndpoints from "./oauthClient";
@@ -62,7 +63,7 @@ import {
 	seedResourcesOnce,
 } from "./resources";
 import { revokeEndpoint } from "./revoke";
-import { schema } from "./schema";
+import { createOAuthProviderSchema } from "./schema";
 import { DEFAULT_CODE_EXPIRES_IN, readSignedOAuthQuery } from "./signed-query";
 import { STANDARD_CLAIM_NAMES, STANDARD_CLAIMS } from "./standard-claims";
 import { revokeUserTokens, tokenEndpoint } from "./token";
@@ -430,7 +431,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 			if (opts.scopes?.includes("openid")) {
 				return {
 					response: createMetadataResponse(
-						oidcServerMetadata(endpointCtx, opts),
+						await resolveOidcServerMetadata(endpointCtx, opts),
 					),
 				};
 			}
@@ -443,7 +444,9 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 
 		if (isOpenIdConfigRequest) {
 			return {
-				response: createMetadataResponse(oidcServerMetadata(endpointCtx, opts)),
+				response: createMetadataResponse(
+					await resolveOidcServerMetadata(endpointCtx, opts),
+				),
 			};
 		}
 	};
@@ -698,6 +701,12 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						"oauth-provider: the JWT plugin uses a custom `jwt.sign`. It must apply `header.typ` to the signed JWT, or the access tokens it signs are rejected, because JWT access tokens must carry `typ: at+jwt` (RFC 9068).",
 					);
 				}
+				if (opts.scopes?.includes("openid")) {
+					await refreshIdTokenSigningAlgorithms(
+						{ context: ctx } as GenericEndpointContext,
+						opts,
+					);
+				}
 			}
 
 			// The hook must register for every configuration path (including
@@ -892,7 +901,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				},
 				async (ctx) => {
 					if (opts.scopes && opts.scopes.includes("openid")) {
-						const metadata = oidcServerMetadata(ctx, opts);
+						const metadata = await resolveOidcServerMetadata(ctx, opts);
 						return metadata;
 					} else {
 						return oauthAuthorizationServerMetadata(ctx, opts);
@@ -918,7 +927,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 					if (opts.scopes && !opts.scopes.includes("openid")) {
 						throw new APIError("NOT_FOUND");
 					}
-					const metadata = oidcServerMetadata(ctx, opts);
+					const metadata = await resolveOidcServerMetadata(ctx, opts);
 					return metadata;
 				},
 			),
@@ -1892,6 +1901,11 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 														description:
 															"Whether the RP requires `iss` and `sid` query parameters on its front-channel logout URI. The OP always sends both.",
 													},
+													id_token_signed_response_alg: {
+														type: "string",
+														description:
+															"JWS algorithm for the client's ID Tokens and Logout Tokens",
+													},
 													token_endpoint_auth_method: {
 														type: "string",
 														description:
@@ -1980,7 +1994,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		// `mergeSchema` applies overrides in place. Clone the package schema so
 		// one auth instance's custom model/field names cannot leak into another
 		// instance created in the same process.
-		schema: mergeSchema(structuredClone(schema), opts?.schema),
+		schema: mergeSchema(createOAuthProviderSchema(), opts?.schema),
 		rateLimit: [
 			// Token endpoint - critical for preventing credential stuffing
 			...(opts.rateLimit?.token !== false

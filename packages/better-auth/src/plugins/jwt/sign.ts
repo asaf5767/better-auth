@@ -68,7 +68,7 @@ type JWTPayloadWithOptional = {
 /**
  * Per-call signing overrides shared by `resolveSigningKey()` and `signJWT()`.
  *
- * Both fields are optional. When set, they shift key selection away from the
+ * The key selectors shift key selection away from the
  * default "most recently created live key" behavior:
  *
  * - `signingKeyId` — load the exact JWKS row whose `id` equals this value
@@ -86,6 +86,8 @@ type JWTPayloadWithOptional = {
 export interface SigningKeyOverrides {
 	signingKeyId?: string | undefined;
 	signingAlgorithm?: JWSAlgorithms | undefined;
+	/** Returns null if there is no stored key for `signingAlgorithm`. */
+	allowKeyCreation?: boolean | undefined;
 }
 
 /**
@@ -159,6 +161,7 @@ export async function resolveSigningKey(
 		// transactional mint primitive on the adapter.
 		key = await adapter.getLatestKeyByAlg(ctx, overrides.signingAlgorithm);
 		if (!key) {
+			if (overrides.allowKeyCreation === false) return null;
 			const primaryAlg = getDefaultKeyAlg(options);
 			const preconfig = options?.jwks?.keyPairConfigs?.find(
 				(c) => c.alg === overrides.signingAlgorithm,

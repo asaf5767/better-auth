@@ -1,4 +1,5 @@
 import type { SchemaClient } from "./types";
+import { parseClientMetadata } from "./utils";
 
 /**
  * Complete internal OAuth client record vocabulary.
@@ -47,6 +48,7 @@ const OAUTH_CLIENT_RECORD_FIELDS = {
 	sectorIdentifier: true,
 	referenceId: true,
 	metadata: true,
+	metadataRevision: true,
 } as const satisfies Record<keyof SchemaClient, true>;
 
 const OAUTH_CLIENT_RECORD_FIELD_NAMES = Object.freeze(
@@ -85,6 +87,7 @@ const OAUTH_CLIENT_WIRE_FIELD_NAMES = [
 	"grant_types",
 	"response_types",
 	"application_type",
+	"id_token_signed_response_alg",
 	"disabled",
 	"skip_consent",
 	"enable_end_session",
@@ -134,6 +137,7 @@ const CIMD_FORBIDDEN_SERVER_FIELD_NAMES = new Set([
 	"expiresAt",
 	"createdAt",
 	"updatedAt",
+	"metadataRevision",
 	"softwareId",
 	"softwareVersion",
 	"softwareStatement",
@@ -162,4 +166,53 @@ export function stripReservedOAuthClientMetadataExtensions(
 			([field]) => !OPAQUE_METADATA_RESERVED_FIELDS.has(field),
 		),
 	);
+}
+
+type StoredProtocolMetadata = {
+	id_token_signed_response_alg?: string;
+	documentValidatedAt?: number;
+};
+
+function readProtocolMetadata(
+	client: Pick<SchemaClient, "metadata">,
+): StoredProtocolMetadata {
+	// Older provider versions already reserved the nested `metadata` key.
+	const internal = parseClientMetadata(client.metadata)?.metadata;
+	return typeof internal === "object" && internal !== null
+		? (internal as StoredProtocolMetadata)
+		: {};
+}
+
+export function getClientIdTokenSigningAlg(
+	client: Pick<SchemaClient, "metadata">,
+): string | undefined {
+	const value = readProtocolMetadata(client).id_token_signed_response_alg;
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function getClientMetadataDocumentValidatedAt(
+	client: Pick<SchemaClient, "metadata" | "updatedAt">,
+): number | undefined {
+	const value = readProtocolMetadata(client).documentValidatedAt;
+	return typeof value === "number" && Number.isFinite(value)
+		? value
+		: client.updatedAt == null
+			? undefined
+			: new Date(client.updatedAt).getTime();
+}
+
+export function toStoredClientMetadata(
+	metadata: Record<string, unknown> | undefined,
+	alg: string | undefined,
+	documentValidatedAt?: number,
+): Record<string, unknown> | undefined {
+	const { metadata: _reserved, ...extensions } = metadata ?? {};
+	if (alg !== undefined || documentValidatedAt !== undefined) {
+		const internal: StoredProtocolMetadata = {
+			...(alg === undefined ? {} : { id_token_signed_response_alg: alg }),
+			...(documentValidatedAt === undefined ? {} : { documentValidatedAt }),
+		};
+		return { ...extensions, metadata: internal };
+	}
+	return Object.keys(extensions).length > 0 ? extensions : undefined;
 }

@@ -200,10 +200,16 @@ export type DBFieldAttributeConfig = {
 	/**
 	 * Default value for the field
 	 *
-	 * Note: This will not create a default value on the database level. It will only
-	 * be used when creating a new record.
+	 * Applied by the adapter when creating a record. SQL schema generators can
+	 * also use it as a column default.
 	 */
 	defaultValue?: (DBPrimitive | (() => DBPrimitive)) | undefined;
+	/**
+	 * Include the static string, number, or boolean `defaultValue` when the
+	 * Kysely schema generator creates the column in a new table. Nullable
+	 * unique columns keep their implicit null default.
+	 */
+	databaseDefault?: boolean | undefined;
 	/**
 	 * Update value for the field
 	 *

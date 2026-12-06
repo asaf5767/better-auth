@@ -331,6 +331,8 @@ describe("CIMD - refresh stores what the current document lists", async () => {
 		expect(await readClient(clientId)).toEqual({
 			...before,
 			updatedAt: expect.any(Date),
+			metadataRevision: (before?.metadataRevision ?? 0) + 1,
+			metadata: { metadata: { documentValidatedAt: expect.any(Number) } },
 		});
 		expect(before).toMatchObject({
 			name: "Full Client",
