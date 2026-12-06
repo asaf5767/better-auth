@@ -50,6 +50,7 @@ const HASH_BY_ALG: Record<
 	RS256: { algorithm: "sha256" },
 	ES256: { algorithm: "sha256" },
 	EdDSA: { algorithm: "sha512" },
+	Ed448: { algorithm: "shake256", outputLength: 114 },
 	"ML-DSA-65": { algorithm: "shake256", outputLength: 64 },
 };
 
@@ -98,10 +99,7 @@ async function createProvider(
 			trustedOrigins: ["https://rp.example.com"],
 			logger: { level: "warn", log },
 			plugins: [
-				jwt({
-					...jwtOptions,
-					jwt: { issuer: authServerBaseUrl, ...jwtOptions.jwt },
-				}),
+				jwt(jwtOptions),
 				oauthProvider({
 					loginPage: "/login",
 					consentPage: "/consent",
@@ -667,6 +665,48 @@ describe("id_token_signed_response_alg", () => {
 			});
 		});
 
+		it("validates the effective signing algorithm on client updates", async () => {
+			const validatedAlgorithms: (string | undefined)[] = [];
+			const provider = await createProvider(builtInSigner, {
+				extensions: [
+					{
+						clientMetadata: {
+							validate: ({ client }) => {
+								validatedAlgorithms.push(client.id_token_signed_response_alg);
+							},
+						},
+					},
+				],
+			});
+			const pinned = await provider.createClient({
+				id_token_signed_response_alg: "EdDSA",
+			});
+			validatedAlgorithms.length = 0;
+
+			const renamed = await provider.auth.api.updateOAuthClient({
+				headers: provider.headers,
+				body: {
+					client_id: pinned.client_id,
+					update: { client_name: "Renamed client" },
+				},
+			});
+			expect(renamed).toMatchObject({
+				client_name: "Renamed client",
+				id_token_signed_response_alg: "EdDSA",
+			});
+			expect(validatedAlgorithms).toEqual(["EdDSA"]);
+
+			const cleared = await provider.auth.api.adminUpdateOAuthClient({
+				headers: provider.headers,
+				body: {
+					client_id: pinned.client_id,
+					update: { id_token_signed_response_alg: null },
+				},
+			});
+			expect(cleared?.id_token_signed_response_alg).toBeUndefined();
+			expect(validatedAlgorithms).toEqual(["EdDSA", undefined]);
+		});
+
 		it("updates PostgreSQL json client metadata repeatedly", async () => {
 			const provider = await createProvider(
 				builtInSigner,
@@ -1111,14 +1151,12 @@ describe("id_token_signed_response_alg", () => {
 				},
 				adapter: { getJwks: async () => keys, createJwk },
 			});
-			expect(
-				(await provider.auth.api.getOpenIdConfig())
-					.id_token_signing_alg_values_supported,
-			).toEqual(["EdDSA"]);
+			const metadata = await provider.auth.api.getOpenIdConfig();
+			expect(metadata.id_token_signing_alg_values_supported).toEqual(["EdDSA"]);
 			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_001);
 			try {
 				const discovery = await provider.auth.handler(
-					new Request(`${authServerBaseUrl}/.well-known/openid-configuration`),
+					new Request(`${metadata.issuer}/.well-known/openid-configuration`),
 				);
 				expect(discovery.status).toBe(200);
 				expect(await discovery.json()).toMatchObject({
@@ -1171,13 +1209,67 @@ describe("id_token_signed_response_alg", () => {
 	});
 
 	describe("custom jwt.sign", () => {
-		const customSigner: Pick<JwtOptions, "jwks"> = {
+		const customSigner = {
 			jwks: {
 				remoteUrl: `${authServerBaseUrl}/jwks`,
 				keyPairConfig: { alg: "RS256" },
 				keyPairConfigs: [{ alg: "ES256" }],
 			},
-		};
+		} as const satisfies Pick<JwtOptions, "jwks">;
+
+		it.for(["/oauth2/register", "/oauth2/update-client"] as const)(
+			"rechecks a previously available signer at %s",
+			async (path) => {
+				let available = true;
+				const provider = await createProvider({
+					...customSigner,
+					jwt: {
+						sign: async (payload, _header, options) => {
+							const alg = options?.signingAlgorithm ?? "RS256";
+							if (alg === "ES256" && !available)
+								throw new Error("Signer offline");
+							return `${encodeJwtPart({ alg })}.${encodeJwtPart(payload)}.sig`;
+						},
+					},
+				});
+				const pinned = await provider.createClient({
+					id_token_signed_response_alg: "RS256",
+				});
+				expect(
+					(await provider.auth.api.getOpenIdConfig())
+						.id_token_signing_alg_values_supported,
+				).toContain("ES256");
+				available = false;
+
+				const pin = { id_token_signed_response_alg: "ES256" };
+				const headers = new Headers(provider.headers);
+				headers.set("Content-Type", "application/json");
+				const response = await provider.auth.handler(
+					new Request(`${authServerBaseUrl}/api/auth${path}`, {
+						method: "POST",
+						headers,
+						body: JSON.stringify(
+							path === "/oauth2/register"
+								? { redirect_uris: [webRedirectUri], ...pin }
+								: { client_id: pinned.client_id, update: pin },
+						),
+					}),
+				);
+
+				expect(response.status).toBe(400);
+				expect(await response.json()).toMatchObject({
+					error: "invalid_client_metadata",
+					error_description: expect.stringContaining('"ES256"'),
+				});
+				if (path === "/oauth2/update-client") {
+					const stored = await provider.auth.api.getOAuthClient({
+						headers: provider.headers,
+						query: { client_id: pinned.client_id },
+					});
+					expect(stored?.id_token_signed_response_alg).toBe("RS256");
+				}
+			},
+		);
 
 		it("refuses at registration an algorithm the signer does not honor", async () => {
 			const sign = vi.fn(
@@ -1446,7 +1538,7 @@ describe("id_token_signed_response_alg", () => {
 			},
 		);
 
-		it("checks each configured algorithm once and signs ID tokens with the selected one", async () => {
+		it("caches discovery probes and rechecks explicit pins before signing with the selected algorithm", async () => {
 			const sign = vi.fn(
 				async (
 					payload: JWTPayload,
@@ -1463,18 +1555,20 @@ describe("id_token_signed_response_alg", () => {
 				jwt: { sign },
 			});
 
-			expect(
-				(await provider.auth.api.getOpenIdConfig())
-					.id_token_signing_alg_values_supported,
-			).toEqual(["RS256", "ES256"]);
+			for (let attempt = 0; attempt < 2; attempt++) {
+				expect(
+					(await provider.auth.api.getOpenIdConfig())
+						.id_token_signing_alg_values_supported,
+				).toEqual(["RS256", "ES256"]);
+			}
+			expect(sign).toHaveBeenCalledTimes(2);
 			const first = await provider.createClient({
 				id_token_signed_response_alg: "ES256",
 			});
 			await provider.createClient({ id_token_signed_response_alg: "ES256" });
-			const probes = sign.mock.calls.length;
+			expect(sign).toHaveBeenCalledTimes(4);
 			const { data } = await provider.issueTokens(first);
 
-			expect(probes).toBe(2);
 			expect(sign).toHaveBeenLastCalledWith(expect.anything(), undefined, {
 				signingKeyId: undefined,
 				signingAlgorithm: "ES256",
@@ -1483,6 +1577,56 @@ describe("id_token_signed_response_alg", () => {
 			expect(decodeJwt(data!.id_token).at_hash).toBe(
 				leftHalfHash(data!.access_token, "ES256"),
 			);
+		});
+
+		it("uses the matching additional EdDSA curve before the primary curve for pinned ID tokens", async () => {
+			const provider = await createProvider({
+				jwks: {
+					remoteUrl: `${authServerBaseUrl}/jwks`,
+					keyPairConfig: { alg: "EdDSA", crv: "Ed448" },
+					keyPairConfigs: [{ alg: "EdDSA", crv: "Ed25519" }],
+				},
+				jwt: {
+					sign: (payload) =>
+						`${encodeJwtPart({ alg: "EdDSA" })}.${encodeJwtPart(payload)}.sig`,
+				},
+			});
+			const pinned = await provider.createClient({
+				id_token_signed_response_alg: "EdDSA",
+			});
+			const unpinned = await provider.createClient();
+			const { data: pinnedTokens } = await provider.issueTokens(pinned);
+			const { data: unpinnedTokens } = await provider.issueTokens(unpinned);
+
+			expect(decodeJwt(pinnedTokens!.id_token).at_hash).toBe(
+				leftHalfHash(pinnedTokens!.access_token, "EdDSA"),
+			);
+			expect(decodeJwt(unpinnedTokens!.id_token).at_hash).toBe(
+				leftHalfHash(unpinnedTokens!.access_token, "Ed448"),
+			);
+		});
+
+		it("rejects a custom EdDSA pin without a curve on the matching entry", async () => {
+			const provider = await createProvider({
+				jwks: {
+					remoteUrl: `${authServerBaseUrl}/jwks`,
+					keyPairConfig: { alg: "EdDSA", crv: "Ed448" },
+					keyPairConfigs: [{ alg: "EdDSA" }],
+				},
+				jwt: {
+					sign: (payload) =>
+						`${encodeJwtPart({ alg: "EdDSA" })}.${encodeJwtPart(payload)}.sig`,
+				},
+			});
+
+			await expect(
+				provider.createClient({ id_token_signed_response_alg: "EdDSA" }),
+			).rejects.toMatchObject({
+				body: {
+					error: "invalid_client_metadata",
+					error_description: expect.stringContaining('"EdDSA"'),
+				},
+			});
 		});
 	});
 });

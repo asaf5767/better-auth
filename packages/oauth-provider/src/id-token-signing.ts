@@ -1,7 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError } from "better-auth/api";
 import type {
-	JWKOptions,
 	JWSAlgorithms,
 	JwtOptions,
 	ResolvedSigningKey,
@@ -13,6 +12,7 @@ import {
 } from "better-auth/plugins";
 import { CompactSign, decodeProtectedHeader, importJWK } from "jose";
 import { getClientIdTokenSigningAlg } from "./client-metadata";
+import { resolveTokenHashDigest } from "./token-hash";
 import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import { decryptStoredClientSecret, getJwtPlugin } from "./utils";
 
@@ -86,6 +86,11 @@ async function probeSigningAlgorithm(
 ): Promise<boolean> {
 	try {
 		if (options?.jwt?.sign) {
+			if (alg === "EdDSA") {
+				const config = getKeyPairConfig(options, alg);
+				const curve = config?.alg === "EdDSA" ? config.crv : undefined;
+				if (!resolveTokenHashDigest({ alg, curve })) return false;
+			}
 			const now = Math.floor(Date.now() / 1000);
 			const token = await signJWT(ctx, {
 				options,
@@ -106,10 +111,14 @@ async function probeSigningAlgorithm(
 		if (requiresStoredSigningKey(options, alg)) {
 			return false;
 		}
-		const { privateWebKey } = await generateExportedKeyPair({
-			...options,
-			jwks: { ...options?.jwks, keyPairConfig: getKeyPairConfig(options, alg) },
-		});
+		const additionalConfig = options?.jwks?.keyPairConfigs?.find(
+			(config) => config.alg === alg,
+		);
+		const { privateWebKey } = await generateExportedKeyPair(
+			additionalConfig
+				? { jwks: { keyPairConfig: additionalConfig } }
+				: options,
+		);
 		const privateKey = await importJWK(privateWebKey, alg);
 		return await canSignWithKey({ alg, kid: "", privateKey }, alg);
 	} catch {
@@ -121,6 +130,7 @@ function checkSigningCapability(
 	ctx: GenericEndpointContext,
 	options: JwtOptions | undefined,
 	alg: JWSAlgorithms,
+	{ recheckAvailable = false }: { recheckAvailable?: boolean } = {},
 ): Promise<boolean> {
 	const adapter = ctx.context.adapter;
 	let capabilities = knownCapabilities.get(adapter);
@@ -133,6 +143,7 @@ function checkSigningCapability(
 	if (
 		previous &&
 		previous.expiresAt > Date.now() &&
+		(!recheckAvailable || previous.available === false) &&
 		!requiresStoredSigningKey(options, alg)
 	) {
 		return Promise.resolve(previous.available === true);
@@ -179,10 +190,7 @@ export function getIdTokenSigningAlgorithms(
 	);
 }
 
-export function getKeyPairConfig(
-	options: JwtOptions | undefined,
-	alg: string,
-): JWKOptions | undefined {
+export function getKeyPairConfig(options: JwtOptions | undefined, alg: string) {
 	// Explicit overrides use keyPairConfigs first, as resolveSigningKey does.
 	return (
 		options?.jwks?.keyPairConfigs?.find((config) => config.alg === alg) ??
@@ -284,7 +292,12 @@ export async function assertIdTokenSigningAlgSupported(
 		const configured = configuredAlgorithms(options).find(
 			(value) => value === alg,
 		);
-		if (configured && (await checkSigningCapability(ctx, options, configured)))
+		if (
+			configured &&
+			(await checkSigningCapability(ctx, options, configured, {
+				recheckAvailable: true,
+			}))
+		)
 			return;
 	}
 	throw new APIError("BAD_REQUEST", {

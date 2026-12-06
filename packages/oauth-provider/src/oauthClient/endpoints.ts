@@ -387,13 +387,16 @@ async function tryUpdateClient(
 		}
 	}
 
+	const effectiveAlgorithm =
+		requestedAlgorithm === undefined
+			? getClientIdTokenSigningAlg(client)
+			: (requestedAlgorithm ?? undefined);
 	const updatedMetadata = {
 		// Converted without its metadata, which schemaToOAuth would spread onto
 		// the client; the effective metadata is passed explicitly below.
 		...schemaToOAuth({ ...client, metadata: undefined }),
 		...updates,
-		// Check signing availability only when the request specifies a pin.
-		id_token_signed_response_alg: requestedAlgorithm ?? undefined,
+		id_token_signed_response_alg: effectiveAlgorithm,
 		// An update's `metadata` replaces the stored object.
 		metadata: updates.metadata ?? parseClientMetadata(client.metadata),
 	};
@@ -416,6 +419,7 @@ async function tryUpdateClient(
 				: undefined,
 			clientDiscoveryId: client.clientDiscoveryId ?? undefined,
 			hasClientSecret: Boolean(client.clientSecret),
+			skipSigningAvailabilityCheck: requestedAlgorithm === undefined,
 		});
 	} else if (rawClientCredentialsScopes !== undefined && client.jwksUri) {
 		await assertClientRegistrationJwksUri(client.jwksUri, opts, {
@@ -484,9 +488,7 @@ async function tryUpdateClient(
 				updates.metadata === undefined
 					? parseClientMetadata(client.metadata)
 					: stripReservedOAuthClientMetadataExtensions(updates.metadata),
-				requestedAlgorithm === undefined
-					? getClientIdTokenSigningAlg(client)
-					: (requestedAlgorithm ?? undefined),
+				effectiveAlgorithm,
 				client.clientDiscoveryId
 					? getClientMetadataDocumentValidatedAt(client)
 					: undefined,

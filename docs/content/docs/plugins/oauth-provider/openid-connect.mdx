@@ -103,6 +103,10 @@ By default, ID tokens carry `acr: "0"`, meaning the authentication did not meet 
 
 With `disableJwtPlugin: true`, ID tokens are signed with `HS256` using the client secret, so public clients get no ID token. See [Without the JWT plugin](/docs/plugins/oauth-provider/tokens#without-the-jwt-plugin). The OpenID configuration then omits `jwks_uri`, because there are no keys to publish, and lists `["HS256"]` in `id_token_signing_alg_values_supported`. [OIDC Discovery §3](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata) marks `jwks_uri` as required.
 
+The provider calculates `at_hash` with the digest that [OpenID Connect Token Hash Algorithms 1.0](https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2) assigns to the signing key. Ed25519 uses SHA-512. Ed448 uses SHAKE256 with 114 bytes of output before taking the left half.
+
+With a custom `jwt.sign` callback, set `crv` to match the EdDSA key the callback uses. When a client pins `EdDSA`, the provider reads the curve from the matching entry in `jwks.keyPairConfigs` first. If there is no matching entry, it uses `jwks.keyPairConfig` when its algorithm is `EdDSA`. When the client omits the pin, the provider uses the primary `jwks.keyPairConfig`. To use Ed448 for both pinned and unpinned EdDSA tokens, set `jwks.keyPairConfig` to `{ alg: "EdDSA", crv: "Ed448" }` and omit EdDSA from `jwks.keyPairConfigs`.
+
 ## Authentication context
 
 To assert a stronger authentication class in `acr`, or the methods the user signed in with in `amr`, set `authenticationContext` with both fields:

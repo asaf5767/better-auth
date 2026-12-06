@@ -680,6 +680,7 @@ export async function checkOAuthClient(
 		 */
 		skipExtensionValidation?: boolean;
 		hasClientSecret?: boolean;
+		skipSigningAvailabilityCheck?: boolean;
 	},
 ) {
 	const isClientMetadataDocument =
@@ -1021,7 +1022,10 @@ export async function checkOAuthClient(
 		}
 	}
 
-	if (clientWithDefaults.id_token_signed_response_alg !== undefined) {
+	if (
+		!settings?.skipSigningAvailabilityCheck &&
+		clientWithDefaults.id_token_signed_response_alg !== undefined
+	) {
 		await assertIdTokenSigningAlgSupported(
 			settings?.ctx,
 			opts,

@@ -328,7 +328,7 @@ Implementers:
 * Use the requested `signingAlgorithm` when provided. Otherwise, use the `alg` declared in `keyPairConfig`. Your callback selects the signing key and sets its `kid`. The OAuth provider calculates ID token hash claims for that key and rejects an ID token whose header names a different `alg`.
 * Apply the optional `header` argument to the signed header. It carries the `typ` a token profile requires, such as `at+jwt` for [OAuth provider](/docs/plugins/oauth-provider) access tokens and `logout+jwt` for back-channel logout tokens. The OAuth provider rejects an access token without `typ: at+jwt`, and it logs a warning at startup when `sign` is set as a reminder.
 
-When `jwt.sign` uses `alg: "EdDSA"`, set `jwks.keyPairConfig.crv` to match your signing key. Use `"Ed25519"` for an Ed25519 key or `"Ed448"` for an Ed448 key. The OAuth Provider uses this curve to calculate the ID token's `at_hash` claim.
+When `jwt.sign` uses `alg: "EdDSA"`, set `crv` in the selected key configuration to match your signing key. The OAuth provider uses this curve to calculate the ID token's `at_hash` claim. For the lookup order when clients pin an algorithm, see [ID token claims](/docs/plugins/oauth-provider/openid-connect#id-token-claims).
 
 #### Localized Signing
 
