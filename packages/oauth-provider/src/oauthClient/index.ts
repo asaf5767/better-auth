@@ -3,6 +3,7 @@ import {
 	createAuthEndpoint,
 	sessionMiddleware,
 } from "better-auth/api";
+import type { EndpointOptions } from "better-call";
 import * as z from "zod";
 import { publicSessionMiddleware } from "../middleware";
 import { createOAuthEndpoint } from "../oauth-endpoint";
@@ -28,11 +29,9 @@ import {
 const tokenEndpointAuthMethodSchema = z.string().trim().min(1);
 const grantTypesSchema = z.array(z.string().trim().min(1)).min(1);
 
-function mapIdTokenAlgorithmValidation({
-	issues,
-}: {
-	issues: readonly { path?: readonly unknown[] }[];
-}) {
+const mapIdTokenAlgorithmValidation: NonNullable<
+	EndpointOptions["onValidationError"]
+> = ({ issues }) => {
 	if (
 		issues.some(({ path }) => path?.at(-1) === "id_token_signed_response_alg")
 	) {
@@ -42,7 +41,7 @@ function mapIdTokenAlgorithmValidation({
 				"id_token_signed_response_alg must be a non-empty algorithm name without whitespace",
 		});
 	}
-}
+};
 
 export const adminCreateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 	createAuthEndpoint(
