@@ -186,7 +186,8 @@ export function oauthAuthorizationServerMetadata(
 
 /**
  * Builds OpenID Connect discovery metadata from the last checked signing capabilities,
- * using the configured primary algorithm before it has been checked.
+ * using the configured primary algorithm before it has been checked. With
+ * `disableJwtPlugin: true`, it advertises `["HS256"]`.
  * Use {@link resolveOidcServerMetadata} to refresh them using the discovery endpoint's cache policy.
  */
 export function oidcServerMetadata(
