@@ -12,6 +12,7 @@ export {
 	oauthProviderAuthServerMetadata,
 	oauthProviderOpenIdConfigMetadata,
 	oidcServerMetadata,
+	resolveOidcServerMetadata,
 } from "./metadata";
 export {
 	DEFAULT_OAUTH_SCOPES,

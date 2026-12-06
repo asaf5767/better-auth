@@ -24,6 +24,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { toStoredClientMetadata } from "./client-metadata";
+import { oidcServerMetadata, resolveOidcServerMetadata } from "./index";
 import { oauthProvider } from "./oauth";
 import { registerClientMetadataDocument } from "./register";
 import type { OAuthOptions, SchemaClient, Scope } from "./types";
@@ -1096,6 +1097,41 @@ describe("id_token_signed_response_alg", () => {
 			const issued = await provider.issueTokens(client);
 			expect(decodeProtectedHeader(issued.data!.id_token).alg).toBe("RS256");
 			expect(await adapter.count({ model: "jwks" })).toBe(1);
+		});
+
+		it("publishes a newly provisioned signing algorithm through the public metadata helper", async () => {
+			const jwtOptions: JwtOptions = {
+				jwks: {
+					keyPairConfig: { alg: "RS256" },
+					keyPairConfigs: [{ alg: "ES256" }],
+				},
+			};
+			const { auth, context } = await createProvider(jwtOptions, {}, false);
+			const ctx = { context } as GenericEndpointContext;
+			const options = context.getPlugin("oauth-provider")!.options;
+
+			expect(
+				oidcServerMetadata(ctx, options).id_token_signing_alg_values_supported,
+			).toEqual(["RS256"]);
+
+			await signJWT(ctx, {
+				options: jwtOptions,
+				payload: {},
+				signingAlgorithm: "ES256",
+			});
+			vi.useFakeTimers({ toFake: ["Date"] });
+			try {
+				vi.setSystemTime(Date.now() + 120_000);
+				const metadata = await resolveOidcServerMetadata(ctx, options);
+				expect(metadata.id_token_signing_alg_values_supported).toEqual([
+					"RS256",
+					"ES256",
+				]);
+				expect(oidcServerMetadata(ctx, options)).toEqual(metadata);
+				expect(await auth.api.getOpenIdConfig()).toEqual(metadata);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it("omits a configured algorithm when the selected key cannot sign", async () => {

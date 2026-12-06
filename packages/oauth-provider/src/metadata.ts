@@ -184,6 +184,10 @@ export function oauthAuthorizationServerMetadata(
 	);
 }
 
+/**
+ * Builds OpenID Connect discovery metadata from the last checked signing capabilities.
+ * Use {@link resolveOidcServerMetadata} to refresh them using the discovery endpoint's cache policy.
+ */
 export function oidcServerMetadata(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]> & { claims?: string[] },
@@ -227,9 +231,10 @@ export function oidcServerMetadata(
 	);
 }
 
+/** Refreshes signing capabilities as needed and builds OpenID Connect discovery metadata. */
 export async function resolveOidcServerMetadata(
 	ctx: GenericEndpointContext,
-	opts: OAuthOptions<Scope[]>,
+	opts: OAuthOptions<Scope[]> & { claims?: string[] },
 ) {
 	await refreshIdTokenSigningAlgorithms(ctx, opts);
 	return oidcServerMetadata(ctx, opts);
