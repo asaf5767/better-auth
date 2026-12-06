@@ -184,9 +184,10 @@ export function getIdTokenSigningAlgorithms(
 	options: JwtOptions | undefined,
 ): JWSAlgorithms[] | ["HS256"] {
 	if (opts.disableJwtPlugin) return ["HS256"];
+	const primary = options?.jwks?.keyPairConfig?.alg ?? "EdDSA";
 	const capabilities = knownCapabilities.get(ctx.context.adapter);
 	return configuredAlgorithms(options).filter(
-		(alg) => capabilities?.get(alg)?.available === true,
+		(alg) => capabilities?.get(alg)?.available ?? alg === primary,
 	);
 }
 

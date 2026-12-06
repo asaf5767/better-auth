@@ -1,6 +1,12 @@
-import type { BetterAuthOptions } from "@better-auth/core";
+import { DatabaseSync } from "node:sqlite";
+import type {
+	BetterAuthOptions,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import { APIError, BetterAuthError } from "@better-auth/core/error";
+import { betterAuth } from "better-auth";
 import { createAuthClient } from "better-auth/client";
+import { getMigrations } from "better-auth/db/migration";
 import { DPOP_SIGNING_ALGORITHMS } from "better-auth/oauth2";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
@@ -9,12 +15,61 @@ import { describe, expect, it } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProviderResourceClient } from "./client-resource";
 import { extendOAuthProvider } from "./extensions";
+import { oidcServerMetadata } from "./index";
 import {
 	oauthProviderAuthServerMetadata,
 	oauthProviderOpenIdConfigMetadata,
 } from "./metadata";
 import { oauthProvider } from "./oauth";
 import type { ClientDiscovery, OAuthOptions, Scope } from "./types";
+
+/** @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata */
+describe("ID token signing metadata on startup", () => {
+	function createAuth(database: DatabaseSync, jwtOptions?: JwtOptions) {
+		return betterAuth({
+			baseURL: "http://localhost:3000",
+			database,
+			plugins: [
+				jwt(jwtOptions),
+				oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+			],
+		});
+	}
+
+	it.each([{ alg: "EdDSA", crv: "Ed25519" }, { alg: "ES256" }] as const)(
+		"includes the primary $alg algorithm in the synchronous snapshot before resolution",
+		async (keyPairConfig) => {
+			using database = new DatabaseSync(":memory:");
+			const auth = createAuth(database, {
+				jwks: { keyPairConfig, keyPairConfigs: [{ alg: "RS256" }] },
+			});
+			const context = await auth.$context;
+			const options = context.getPlugin("oauth-provider")!.options;
+			const ctx = { context } as GenericEndpointContext;
+			expect(oidcServerMetadata(ctx, options)).toMatchObject({
+				id_token_signing_alg_values_supported: [keyPairConfig.alg],
+			});
+		},
+	);
+
+	it.each([
+		"/.well-known/oauth-authorization-server/api/auth",
+		"/api/auth/.well-known/openid-configuration",
+	])("advertises EdDSA at %s after startup migrations", async (path) => {
+		using database = new DatabaseSync(":memory:");
+		const auth = createAuth(database);
+		await auth.$context;
+		await (await getMigrations(auth.options)).runMigrations();
+
+		const response = await auth.handler(
+			new Request(`http://localhost:3000${path}`),
+		);
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			id_token_signing_alg_values_supported: ["EdDSA"],
+		});
+	});
+});
 
 describe("oauth metadata", async () => {
 	const authServerBaseUrl = "http://localhost:3000";

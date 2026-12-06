@@ -28,7 +28,6 @@ import {
 	validateAdvertisedAuthMethodsShape,
 	validateOAuthProviderExtensions,
 } from "./extensions";
-import { refreshIdTokenSigningAlgorithms } from "./id-token-signing";
 import { introspectEndpoint } from "./introspect";
 import type { SessionLogoutPlan } from "./logout";
 import {
@@ -699,12 +698,6 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				if (jwtPluginOptions?.jwt?.sign) {
 					ctx.logger.warn(
 						"oauth-provider: the JWT plugin uses a custom `jwt.sign`. It must apply `header.typ` to the signed JWT, or the access tokens it signs are rejected, because JWT access tokens must carry `typ: at+jwt` (RFC 9068).",
-					);
-				}
-				if (opts.scopes?.includes("openid")) {
-					await refreshIdTokenSigningAlgorithms(
-						{ context: ctx } as GenericEndpointContext,
-						opts,
 					);
 				}
 			}

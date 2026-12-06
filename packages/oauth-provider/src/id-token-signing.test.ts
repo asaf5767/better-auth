@@ -1113,6 +1113,9 @@ describe("id_token_signed_response_alg", () => {
 			expect(
 				oidcServerMetadata(ctx, options).id_token_signing_alg_values_supported,
 			).toEqual(["RS256"]);
+			expect(await auth.api.getOAuthServerConfig()).toMatchObject({
+				id_token_signing_alg_values_supported: ["RS256"],
+			});
 
 			await signJWT(ctx, {
 				options: jwtOptions,
