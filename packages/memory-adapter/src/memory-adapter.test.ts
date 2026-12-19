@@ -735,4 +735,26 @@ describe("memory adapter mixed AND/OR where clauses", () => {
 
 		expect(rows.map((r) => r.id).sort()).toEqual(["1", "2", "4"]);
 	});
+
+	it("treats a null field as a non-match for starts_with and ends_with", async () => {
+		const { adapter } = setup();
+		await adapter.create({
+			model: "widget",
+			data: { id: "null-name", name: null },
+			forceAllowId: true,
+		});
+		await seedWidget(adapter, "named", "alpha");
+
+		const startsWith = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [{ field: "name", operator: "starts_with", value: "a" }],
+		});
+		expect(startsWith.map((row) => row.id)).toEqual(["named"]);
+
+		const endsWith = await adapter.findMany<{ id: string }>({
+			model: "widget",
+			where: [{ field: "name", operator: "ends_with", value: "a" }],
+		});
+		expect(endsWith.map((row) => row.id)).toEqual(["named"]);
+	});
 });

@@ -290,12 +290,20 @@ export const memoryAdapter = (
 									if (isInsensitive) {
 										return insensitiveStartsWith(record[field], value);
 									}
-									return record[field].startsWith(value);
+									return (
+										typeof record[field] === "string" &&
+										typeof value === "string" &&
+										record[field].startsWith(value)
+									);
 								case "ends_with":
 									if (isInsensitive) {
 										return insensitiveEndsWith(record[field], value);
 									}
-									return record[field].endsWith(value);
+									return (
+										typeof record[field] === "string" &&
+										typeof value === "string" &&
+										record[field].endsWith(value)
+									);
 								case "ne":
 									if (isInsensitive) {
 										return !insensitiveCompare(record[field], value);
