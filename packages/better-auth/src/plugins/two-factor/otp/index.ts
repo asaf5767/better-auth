@@ -122,7 +122,12 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 		storeOTP: "plain",
 		digits: 6,
 		...options,
-		period: (options?.period || 3) * 60 * 1000,
+		period:
+			(typeof options?.period === "number" && Number.isFinite(options.period)
+				? options.period
+				: 3) *
+			60 *
+			1000,
 	};
 
 	async function storeOTP(ctx: GenericEndpointContext, otp: string) {
@@ -356,7 +361,11 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 				);
 			}
 			const [otp, counter] = consumed.value?.split(":") ?? [];
-			const allowedAttempts = options?.allowedAttempts || 5;
+			const allowedAttempts =
+				typeof options?.allowedAttempts === "number" &&
+				Number.isFinite(options.allowedAttempts)
+					? options.allowedAttempts
+					: 5;
 			const attempts = parseInt(counter!, 10) || 0;
 			if (attempts >= allowedAttempts) {
 				// The budget is spent. The row stays consumed, so the next
