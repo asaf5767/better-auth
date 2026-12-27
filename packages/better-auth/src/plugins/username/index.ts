@@ -159,8 +159,16 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 			: displayUsername;
 	};
 
-	const minUsernameLength = options?.minUsernameLength || 3;
-	const maxUsernameLength = options?.maxUsernameLength || 30;
+	const minUsernameLength =
+		typeof options?.minUsernameLength === "number" &&
+		Number.isFinite(options.minUsernameLength)
+			? options.minUsernameLength
+			: 3;
+	const maxUsernameLength =
+		typeof options?.maxUsernameLength === "number" &&
+		Number.isFinite(options.maxUsernameLength)
+			? options.maxUsernameLength
+			: 30;
 	const validator = options?.usernameValidator || defaultUsernameValidator;
 
 	const pathsWithHttpHookValidation = ["/sign-up/email", "/update-user"];
