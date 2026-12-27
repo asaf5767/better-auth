@@ -272,7 +272,12 @@ export const magicLink = (options: MagicLinkOptions) => {
 								name: ctx.body.name,
 							}),
 							expiresAt: new Date(
-								Date.now() + (opts.expiresIn || 60 * 5) * 1000,
+								Date.now() +
+									(typeof opts.expiresIn === "number" &&
+									Number.isFinite(opts.expiresIn)
+										? opts.expiresIn
+										: 60 * 5) *
+										1000,
 							),
 						});
 					if (!verification) {
